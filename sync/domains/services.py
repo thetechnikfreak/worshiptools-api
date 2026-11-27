@@ -132,6 +132,8 @@ class ServicesSyncDomain:
         wt_by_id = {s.id: s for s in wt_services}
 
         links = self.state.get_links("service", active_only=True)
+        all_service_links = self.state.get_links("service", active_only=False)
+        all_linked_wt_ids = set(l["wt_id"] for l in all_service_links)
         linked_ct_ids = set()
         linked_wt_ids = set()
 
@@ -270,7 +272,7 @@ class ServicesSyncDomain:
 
         # Remaining unlinked WT services -> Create in CT
         for wt_item in unlinked_wt:
-            if wt_item.id in matched_wt_ids:
+            if wt_item.id in matched_wt_ids or wt_item.id in all_linked_wt_ids:
                 continue
             result["created_in_ct"].append({"wt_id": wt_item.id, "type": wt_item.type_name, "time": wt_item.start_time, "name": wt_item.name})
             if not dry_run:

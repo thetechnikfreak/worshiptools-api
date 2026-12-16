@@ -484,12 +484,15 @@ def test_chunk_assembler_multi_and_unchunked():
         ("text", "media", "song"),
         ("slides", "", "presentation"),
         ("presentation", "", "presentation"),
+        ("googleSlides", "", "presentation"),
         ("bible", "media", "bible"),
         ("", "media", "media"),
         ("", "web", "web"),
         ("", "webVid", "web_video"),
         ("", "liveVid", "live_video"),
         ("", "sslvid", "lyric_video"),
+        ("", "color", "color"),
+        ("", "inherit", "blank"),
         ("", "", "blank"),
     ],
 )
@@ -504,7 +507,7 @@ def test_classify_client_event_all_types(fg_type, bg_type, expected_type):
         "current_cue": {
             "id": cue_id,
             "name": "Test Item",
-            "foreground": {"type": fg_type, "text": "song-1" if fg_type == "text" else "", "presentation": "pres-1" if fg_type in ("slides", "presentation") else ""},
+            "foreground": {"type": fg_type, "text": "song-1" if fg_type == "text" else "", "presentation": "pres-1" if fg_type in ("slides", "presentation", "googleSlides") else ""},
             "background": {"type": bg_type, "media": "med-1" if bg_type == "media" else "", "data": {"url": "https://example.org"} if bg_type == "web" else {}},
         },
         "current_slide": {"id": slide_ref},
@@ -523,6 +526,9 @@ def test_classify_client_event_all_types(fg_type, bg_type, expected_type):
     res = classify_client_event(ev, slides_event=slides_ev, presentation_source="pdf" if fg_type == "slides" else None)
     assert res["is_live"] is True
     assert res["slide_type"] == expected_type
+    if fg_type == "googleSlides":
+        assert res["presentation_source"] == "google_slides"
+        assert res["current_cue"]["presentation_id"] == "pres-1"
     assert res["current_slide"]["number"] == 2
     assert res["current_slide"]["total"] == 2
     assert res["current_slide"]["title"] == "Verse 1"

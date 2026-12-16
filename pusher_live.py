@@ -19,12 +19,15 @@ SLIDE_TYPE_MAP: Dict[str, str] = {
     "text": "song",
     "slides": "presentation",
     "presentation": "presentation",
+    "googleSlides": "presentation",
     "bible": "bible",
     "media": "media",
     "web": "web",
     "webVid": "web_video",
     "liveVid": "live_video",
     "sslvid": "lyric_video",
+    "color": "color",
+    "inherit": "blank",
     "": "blank",
 }
 
@@ -101,6 +104,8 @@ def classify_client_event(
     bg_type = str(bg.get("type") or "")
     raw_type = fg_type or bg_type or ""
     slide_type = SLIDE_TYPE_MAP.get(raw_type, raw_type or "blank")
+    if fg_type == "googleSlides" and presentation_source is None:
+        presentation_source = "google_slides"
 
     raw_slide = ev.get("current_slide") if isinstance(ev.get("current_slide"), dict) else None
     slide_ref_id = str(raw_slide.get("id") or "") if raw_slide else ""
@@ -114,7 +119,7 @@ def classify_client_event(
             "id": cue_id,
             "name": raw_cue.get("name"),
             "song_id": fg.get("text") if fg_type == "text" else None,
-            "presentation_id": fg.get("presentation") if fg_type in ("slides", "presentation") else None,
+            "presentation_id": fg.get("presentation") if fg_type in ("slides", "presentation", "googleSlides") else None,
             "media_id": bg.get("media") if bg_type == "media" else None,
             "web_url": bg_data.get("url") if bg_type == "web" else None,
         }

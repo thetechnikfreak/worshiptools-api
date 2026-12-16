@@ -269,7 +269,7 @@ Liefert den aktuellen Live-Zustand des verbundenen WorshipTools-Presenter-Rechne
   - `?machine_id=<id>`: Fragt gezielt einen bestimmten Presenter-Rechner ab (Standard: zuletzt aktiver Rechner).
   - `?refresh=1`: Sendet `client-command` `activate` an Presenter und wartet kurz (bis 1,5 s) auf eine frische Antwort.
   - `?include_raw=1`: Hängt die unverarbeiteten Payloads (`client_event`, `slides`, `cuelist`) unter `raw` an.
-- **Mögliche `slide_type`-Werte:** `song` (`text`), `presentation` (`slides` / `presentation`), `bible` (`bible`), `media` (`media`), `web` (`web`), `web_video` (`webVid`), `live_video` (`liveVid`), `lyric_video` (`sslvid`), `blank`, `offline`.
+- **Mögliche `slide_type`-Werte:** `song` (`text`), `presentation` (`slides` / `presentation` / `googleSlides`), `bible` (`bible`), `media` (`media`), `web` (`web`), `web_video` (`webVid`), `live_video` (`liveVid`), `lyric_video` (`sslvid`), `color` (`color`), `blank` (`inherit` / leer), `offline`.
 - **Beispiel-Response:**
   ```json
   {

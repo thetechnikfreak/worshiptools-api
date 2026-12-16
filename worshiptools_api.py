@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
 import uuid
@@ -25,11 +26,16 @@ class Worshiptools_API:
         self.base_url = "https://api.worship.tools/v1"
         self.auth_url = "https://auth.worshiptools.com"
         self.site_url = "https://www.worshiptools.com"
+        self.stage_url = "https://stage.worshiptools.com"
         self.firestore_base_url = (
             "https://firestore.googleapis.com/v1/projects/worship-extreme-datastore/"
             "databases/(default)/documents"
         )
         self.refresh_token = None
+        self.pusher_token = os.environ.get("WORSHIPTOOLS_PUSHER_TOKEN") or None
+        self.pusher_refresh_token = None
+        self._auth_lock = threading.Lock()
+        self._pusher_auth_lock = threading.Lock()
         self.firebase_token = None
         self._firebase_config = None
         self.storage_bucket = "we-data"
@@ -48,25 +54,42 @@ class Worshiptools_API:
         if not self.token:
             raise ValueError("Failed to authenticate. Check your email/password.")
 
-    def _authenticate(self):
-        """Authenticate via OAuth2 Authorization Code flow."""
-        try:
-            self.session.cookies.clear()
+    def _authenticate_web_oauth(self, login_url: str, label: str = "web"):
+        """Authenticate via OAuth2 Authorization Code flow in an isolated session."""
+        if not self.email or not self.password:
+            logger.warning("Cannot perform %s OAuth login: missing email/password.", label)
+            return None, None
 
-            # Step 1: Start OAuth from www.worshiptools.com to get proper server-side state
-            login_page_resp = self.session.get(f"{self.site_url}/auth/login", allow_redirects=False)
+        auth_session = requests.Session()
+        auth_session.headers.update({
+            'User-Agent': self.session.headers.get(
+                'User-Agent',
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36',
+            ),
+            'Accept': self.session.headers.get(
+                'Accept',
+                'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            ),
+        })
+
+        try:
+            # Step 1: Start OAuth from the target web app to get proper server-side state
+            login_page_resp = auth_session.get(login_url, allow_redirects=False)
 
             if login_page_resp.status_code not in (301, 302, 303, 307, 308):
-                print(f"Failed to initiate OAuth flow: status {login_page_resp.status_code}")
-                return None
+                logger.warning("Failed to initiate %s OAuth flow: status %s", label, login_page_resp.status_code)
+                return None, None
 
             auth_redirect = login_page_resp.headers.get('Location', '')
+            if auth_redirect.startswith('/'):
+                parsed = urlparse(login_page_resp.url)
+                auth_redirect = f"{parsed.scheme}://{parsed.netloc}{auth_redirect}"
 
             # Step 2: Follow redirect to auth.worshiptools.com
-            auth_resp = self.session.get(auth_redirect, allow_redirects=True)
+            auth_resp = auth_session.get(auth_redirect, allow_redirects=True)
 
             # Step 3: POST login credentials
-            login_resp = self.session.post(
+            login_resp = auth_session.post(
                 f"{self.auth_url}/login",
                 data={
                     'email': self.email,
@@ -100,35 +123,96 @@ class Worshiptools_API:
                     callback_url = location
                     break
 
-                login_resp = self.session.get(location, allow_redirects=False)
+                login_resp = auth_session.get(location, allow_redirects=False)
 
             if not code:
-                print("Failed to get authorization code")
-                return None
+                logger.warning("Failed to get %s authorization code", label)
+                return None, None
 
             # Step 5: Call the callback URL with full session to exchange code for token
-            callback_resp = self.session.get(callback_url, allow_redirects=True)
+            callback_resp = auth_session.get(callback_url, allow_redirects=True)
 
-            token = self.session.cookies.get('weAuthToken')
+            token = auth_session.cookies.get('weAuthToken')
+            refresh_token = auth_session.cookies.get('weAuthRefresh')
             if token:
-                self.refresh_token = self.session.cookies.get('weAuthRefresh')
-                print(f"Authentication successful, token length: {len(token)}")
-                return token
+                return token, refresh_token
 
             jwt_pattern = r'eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+'
             jwt_matches = re.findall(jwt_pattern, callback_resp.text)
             if jwt_matches:
-                print(f"Authentication successful (from body), token length: {len(jwt_matches[0])}")
-                return jwt_matches[0]
+                return jwt_matches[0], refresh_token
 
-            print("Failed to extract token from callback response")
-            return None
+            logger.warning("Failed to extract %s token from callback response", label)
+            return None, None
 
         except Exception as e:
-            print(f"Authentication error: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.warning("Authentication error (%s): %s", label, e)
+            return None, None
+        finally:
+            auth_session.close()
+
+    def _authenticate(self):
+        """Authenticate via OAuth2 Authorization Code flow."""
+        with self._auth_lock:
+            token, refresh_token = self._authenticate_web_oauth(f"{self.site_url}/auth/login", label="site")
+            if token:
+                self.refresh_token = refresh_token
+                print(f"Authentication successful, token length: {len(token)}")
+                return token
             return None
+
+    def _authenticate_pusher(self):
+        """Authenticate realtime-scoped token via stage.worshiptools.com."""
+        token, refresh_token = self._authenticate_web_oauth(f"{self.stage_url}/auth/login", label="pusher")
+        if token:
+            self.pusher_token = token
+            self.pusher_refresh_token = refresh_token
+            logger.info("Pusher authentication successful, token length: %d", len(token))
+            return token
+        return None
+
+    def get_pusher_token(self, force_refresh: bool = False) -> str:
+        """Return a valid realtime-scoped JWT for /v1/account/{id}/pusher."""
+        with self._pusher_auth_lock:
+            if not force_refresh and self.pusher_token and not self._is_jwt_expired(self.pusher_token):
+                return self.pusher_token
+            token = self._authenticate_pusher()
+            if not token:
+                raise ValueError("Failed to authenticate Pusher realtime token.")
+            return token
+
+    def request_pusher(self, method: str, **kwargs):
+        """Make a request to /v1/account/{account_id}/pusher using the realtime-scoped token."""
+        url = f"{self.base_url}/account/{self.account_id}/pusher"
+        had_cached_token = bool(self.pusher_token and not self._is_jwt_expired(self.pusher_token))
+        token = self.get_pusher_token()
+
+        headers = dict(kwargs.pop("headers", None) or {})
+        headers["Authorization"] = f"Bearer {token}"
+        headers.setdefault("Accept", "application/json")
+
+        response = self.session.request(method, url, headers=headers, **kwargs)
+
+        if response.status_code == 401 and had_cached_token:
+            logger.info("Pusher token rejected (401), re-authenticating...")
+            token = self.get_pusher_token(force_refresh=True)
+            headers["Authorization"] = f"Bearer {token}"
+            response = self.session.request(method, url, headers=headers, **kwargs)
+
+        if response.status_code == 204:
+            return None
+        response.raise_for_status()
+        if not response.content:
+            return None
+        return response.json()
+
+    def get_pusher_config(self) -> Dict[str, Any]:
+        """Fetch Pusher connection config (APP_KEY, CLUSTER, NAME)."""
+        return self.request_pusher("GET")
+
+    def authorize_pusher_channel(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Authorize a Pusher presence/private channel subscription."""
+        return self.request_pusher("POST", json=payload, headers={"Content-Type": "application/json"})
 
     def _request(self, method, endpoint, **kwargs):
         """Make a request to the account-scoped API (/v1/account/{account_id}/...)"""

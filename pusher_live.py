@@ -259,6 +259,7 @@ class PresenterLiveMonitor:
 
         self._pusher_state: str = "disconnected"
         self._last_error: Optional[str] = None
+        self._connected_in_run: bool = False
         self._machines: Dict[str, Dict[str, Any]] = {}
         self._machine_states: Dict[str, Dict[str, Any]] = {}
         self._subscribed_channels: set[str] = set()
@@ -311,15 +312,17 @@ class PresenterLiveMonitor:
             "socket_id": socket_id,
             "channel_name": channel_name,
             "machineId": self.listener_machine_id,
-            "discoverable": "false",
+            # Must be JSON boolean False; the backend coerces non-empty strings like "false" to True.
+            "discoverable": False,
             "machineOS": _get_machine_os(),
             "machineArch": platform.machine() or "x64",
             "machineName": self.listener_name,
-            # Use wePresenterRemote (never weDesktop) so Presenter does not count us against maxSessions
-            "client": "wePresenterRemote",
+            # The backend maps POST "client" to user_info.clientVersion and derives user_info.client
+            # from the wePresenterStageDisplayBrowser JWT aud claim (never counted against maxSessions).
+            "client": "1.0.0",
             "events": "event,slides,cuelist",
         }
-        resp = self.wt.post("pusher", json=payload)
+        resp = self.wt.authorize_pusher_channel(payload)
         return resp if isinstance(resp, dict) else {}
 
     def _send_ws(self, event_name: str, data: Any, channel: Optional[str] = None) -> bool:
@@ -370,8 +373,9 @@ class PresenterLiveMonitor:
         if not isinstance(info, dict):
             return False
         client = str(info.get("client") or "")
-        discoverable = str(info.get("discoverable", "")).lower() == "true"
-        return client == "weDesktop" or discoverable
+        raw_disc = info.get("discoverable")
+        discoverable = raw_disc is True or str(raw_disc or "").lower() == "true"
+        return client == "weDesktop" or (not client and discoverable)
 
     def _register_machine(self, machine_id: str, info: Dict[str, Any]) -> None:
         if not self._is_presenter_desktop(machine_id, info):
@@ -435,6 +439,7 @@ class PresenterLiveMonitor:
                 self._socket_id = socket_id
                 self._pusher_state = "connected"
                 self._last_error = None
+                self._connected_in_run = True
                 self._subscribed_channels.clear()
                 self._activated_machines.clear()
                 self._machines.clear()
@@ -510,10 +515,12 @@ class PresenterLiveMonitor:
     def _run_loop(self) -> None:
         backoff = 2.0
         while not self._stop_event.is_set():
+            wait_seconds = backoff
             try:
                 with self._lock:
                     self._pusher_state = "connecting"
-                cfg = self.wt.get("pusher")
+                    self._connected_in_run = False
+                cfg = self.wt.get_pusher_config()
                 if not isinstance(cfg, dict) or not cfg.get("APP_KEY") or not cfg.get("CLUSTER"):
                     raise ValueError("Invalid Pusher config returned by /v1/account/{id}/pusher")
 
@@ -550,19 +557,38 @@ class PresenterLiveMonitor:
                     self._ws = ws_app
 
                 ws_app.run_forever(ping_interval=30, ping_timeout=10)
-                backoff = 2.0
+                with self._lock:
+                    established = self._connected_in_run
+                if established:
+                    backoff = 2.0
+                    wait_seconds = backoff
+                else:
+                    wait_seconds = backoff
+                    backoff = min(backoff * 2.0, 30.0)
             except Exception as e:
                 self._connected_event.clear()
+                resp = getattr(e, "response", None)
+                status_code = getattr(resp, "status_code", None)
+                err_text = str(e)
+                if resp is not None:
+                    detail = (getattr(resp, "text", None) or "").strip()[:300]
+                    if detail and detail not in err_text:
+                        err_text = f"{err_text} | body={detail}"
                 with self._lock:
                     self._pusher_state = "error"
-                    self._last_error = str(e)
+                    self._last_error = err_text
                     self._ws = None
-                logger.warning("Pusher live monitor connection failed: %s", e)
+                logger.warning("Pusher live monitor connection failed: %s", err_text)
+                if status_code in (401, 403):
+                    wait_seconds = max(backoff, 30.0)
+                    backoff = min(wait_seconds * 2.0, 300.0)
+                else:
+                    wait_seconds = backoff
+                    backoff = min(backoff * 2.0, 30.0)
 
             if self._stop_event.is_set():
                 break
-            self._stop_event.wait(timeout=backoff)
-            backoff = min(backoff * 2.0, 30.0)
+            self._stop_event.wait(timeout=wait_seconds)
 
     def request_refresh(self, machine_id: Optional[str] = None, timeout: float = 1.5) -> bool:
         with self._lock:

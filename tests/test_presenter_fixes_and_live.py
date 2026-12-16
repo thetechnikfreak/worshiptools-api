@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from PIL import Image
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -539,11 +540,11 @@ def test_monitor_presence_discovery_activation_and_removal(monkeypatch):
     api = _make_wt_api(monkeypatch)
     auth_calls = []
 
-    def fake_post(endpoint, json=None, **kwargs):
-        auth_calls.append((endpoint, json))
-        return {"auth": f"key:sig-{json['channel_name']}"}
+    def fake_auth(payload):
+        auth_calls.append(payload)
+        return {"auth": f"key:sig-{payload['channel_name']}"}
 
-    api.post = MagicMock(side_effect=fake_post)
+    api.authorize_pusher_channel = MagicMock(side_effect=fake_auth)
     mon = PresenterLiveMonitor(api)
 
     sent_frames = []
@@ -554,9 +555,9 @@ def test_monitor_presence_discovery_activation_and_removal(monkeypatch):
     assert any(f["event"] == "pusher:subscribe" and f["data"]["channel"] == "presence-acc-123" for f in sent_frames)
 
     # Verify auth payload safety rules
-    _, acc_auth = auth_calls[0]
-    assert acc_auth["client"] == "wePresenterRemote"
-    assert acc_auth["discoverable"] == "false"
+    acc_auth = auth_calls[0]
+    assert acc_auth["client"] == "1.0.0"
+    assert acc_auth["discoverable"] is False
     assert "event" in acc_auth["events"].split(",")
 
     # 2. Presence lists self, non-presenter client, and one desktop Presenter
@@ -656,3 +657,131 @@ def test_flask_live_state_endpoint_auth_and_payload(monkeypatch):
     assert body["success"] is True
     assert body["slide_type"] == "song"
     mock_start.assert_called_once()
+
+
+def test_get_pusher_token_authenticates_via_stage_and_caches(monkeypatch):
+    monkeypatch.delenv("WORSHIPTOOLS_PUSHER_TOKEN", raising=False)
+    api = _make_wt_api(monkeypatch)
+    tok1 = _make_jwt(3600)
+    tok2 = _make_jwt(3600)
+
+    with patch.object(
+        api,
+        "_authenticate_web_oauth",
+        side_effect=[(tok1, "ref-1"), (tok2, "ref-2")],
+    ) as mock_oauth:
+        first = api.get_pusher_token()
+        second = api.get_pusher_token()
+        assert first == tok1
+        assert second == tok1
+        mock_oauth.assert_called_once_with("https://stage.worshiptools.com/auth/login", label="pusher")
+        assert api.pusher_refresh_token == "ref-1"
+
+        # Expired cached token triggers refresh
+        api.pusher_token = _make_jwt(-10)
+        third = api.get_pusher_token()
+        assert third == tok2
+        assert mock_oauth.call_count == 2
+        assert api.pusher_refresh_token == "ref-2"
+
+
+def test_request_pusher_retries_401_only_when_token_was_cached(monkeypatch):
+    monkeypatch.delenv("WORSHIPTOOLS_PUSHER_TOKEN", raising=False)
+    api = _make_wt_api(monkeypatch)
+
+    def _make_http_resp(status, json_data):
+        r = requests.Response()
+        r.status_code = status
+        r.url = f"{api.base_url}/account/{api.account_id}/pusher"
+        r._content = json.dumps(json_data).encode("utf-8")
+        r.headers["Content-Type"] = "application/json"
+        return r
+
+    # Case 1: Cached token rejected with 401 -> refreshes pusher token once (never calls _authenticate) and succeeds
+    cached_tok = _make_jwt(3600)
+    fresh_tok = _make_jwt(3600)
+    api.pusher_token = cached_tok
+    api._authenticate = MagicMock()
+    api._authenticate_web_oauth = MagicMock(return_value=(fresh_tok, "ref-fresh"))
+    api.session.request = MagicMock(
+        side_effect=[
+            _make_http_resp(401, {"error": {"status": 401, "message": "Expired"}}),
+            _make_http_resp(200, {"APP_KEY": "k", "CLUSTER": "eu", "NAME": "EU"}),
+        ]
+    )
+
+    cfg = api.get_pusher_config()
+    assert cfg["CLUSTER"] == "eu"
+    api._authenticate.assert_not_called()
+    api._authenticate_web_oauth.assert_called_once_with("https://stage.worshiptools.com/auth/login", label="pusher")
+    assert api.session.request.call_count == 2
+    assert api.session.request.call_args_list[0].kwargs["headers"]["Authorization"] == f"Bearer {cached_tok}"
+    assert api.session.request.call_args_list[1].kwargs["headers"]["Authorization"] == f"Bearer {fresh_tok}"
+
+    # Case 2: Freshly fetched token rejected with 401 -> raises HTTPError without a second re-auth
+    api.pusher_token = None
+    api._authenticate_web_oauth.reset_mock()
+    api._authenticate_web_oauth.return_value = (_make_jwt(3600), "ref-2")
+    api.session.request = MagicMock(
+        return_value=_make_http_resp(401, {"error": {"status": 401, "message": "Missing required scope."}})
+    )
+
+    with pytest.raises(requests.HTTPError):
+        api.get_pusher_config()
+    assert api._authenticate_web_oauth.call_count == 1
+    assert api.session.request.call_count == 1
+    api._authenticate.assert_not_called()
+
+
+def test_authenticate_web_oauth_does_not_clear_main_session_cookies(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api.session.cookies.set("existing_cookie", "keep-me", domain="www.worshiptools.com")
+
+    mock_auth_session = MagicMock()
+    mock_auth_session.headers = {}
+    mock_auth_session.cookies = {"weAuthToken": "new-stage-token", "weAuthRefresh": "new-stage-refresh"}
+    r1 = _make_resp(302, headers={"Location": "https://auth.worshiptools.com/authorize?state=s"})
+    r2 = _make_resp(200)
+    r2.url = "https://auth.worshiptools.com/login"
+    r3 = _make_resp(302, headers={"Location": "https://stage.worshiptools.com/auth/callback?code=abc"})
+    r3.url = "https://auth.worshiptools.com/login"
+    r4 = _make_resp(200)
+    mock_auth_session.get.side_effect = [r1, r2, r4]
+    mock_auth_session.post.return_value = r3
+
+    with patch("worshiptools_api.requests.Session", return_value=mock_auth_session):
+        tok, rtok = api._authenticate_web_oauth("https://stage.worshiptools.com/auth/login", label="pusher")
+
+    assert tok == "new-stage-token"
+    assert rtok == "new-stage-refresh"
+    assert api.session.cookies.get("existing_cookie") == "keep-me"
+    mock_auth_session.close.assert_called_once()
+
+
+def test_monitor_slow_backoff_on_401(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    resp = requests.Response()
+    resp.status_code = 401
+    resp.url = f"{api.base_url}/account/{api.account_id}/pusher"
+    resp._content = b'{"error":{"status":401,"message":"Missing required scope."}}'
+    err = requests.HTTPError("401 Client Error: Unauthorized", response=resp)
+
+    api.get_pusher_config = MagicMock(side_effect=err)
+    mon = PresenterLiveMonitor(api)
+
+    waits = []
+
+    def fake_wait(timeout=None):
+        waits.append(timeout)
+        mon._stop_event.set()
+        return True
+
+    mon._stop_event.wait = fake_wait
+    mon._run_loop()
+
+    assert len(waits) == 1
+    assert waits[0] >= 30.0
+    state = mon.get_state()
+    assert state["connected"] is False
+    assert state["pusher_state"] == "error"
+    assert "Missing required scope." in state["last_error"]

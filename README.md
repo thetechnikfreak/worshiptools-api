@@ -264,6 +264,7 @@ curl -X POST http://localhost:5000/api/upload-urls \
 #### `GET /api/live/state`
 Liefert den aktuellen Live-Zustand des verbundenen WorshipTools-Presenter-Rechners in Echtzeit über Pusher (derselbe Kanal wie Presenter Remote / Stage Display).
 
+- **Authentifizierung:** Der Live-Monitor holt automatisch ein auf Echtzeit beschränktes Token über `stage.worshiptools.com` (`wePresenterStageDisplayBrowser`, `discoverable: false`, zählt nicht gegen `maxSessions`). Optional kann ein Token per `WORSHIPTOOLS_PUSHER_TOKEN` überschrieben werden.
 - **Query-Parameter:**
   - `?machine_id=<id>`: Fragt gezielt einen bestimmten Presenter-Rechner ab (Standard: zuletzt aktiver Rechner).
   - `?refresh=1`: Sendet `client-command` `activate` an Presenter und wartet kurz (bis 1,5 s) auf eine frische Antwort.

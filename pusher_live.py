@@ -1,7 +1,10 @@
+import html
 import json
 import logging
 import os
 import platform
+import queue
+import re
 import threading
 import time
 import uuid
@@ -27,6 +30,28 @@ SLIDE_TYPE_MAP: Dict[str, str] = {
 
 CHUNK_TTL_SECONDS = 60.0
 PRESENTATION_SOURCE_TTL_SECONDS = 300.0
+ALLOWED_COMMANDS = frozenset({
+    "activate",
+    "next",
+    "previous",
+    "fireCue",
+    "fireSlide",
+    "clearScreen",
+    "alert",
+    "stageAlert",
+    "media",
+})
+
+
+def _clean_slide_notes(raw_notes: Any) -> Optional[str]:
+    """Strip inline <style> blocks and HTML tags from Presenter slide notes."""
+    if not isinstance(raw_notes, str) or not raw_notes.strip():
+        return None
+    cleaned = re.sub(r"<style\b[^>]*>.*?</style>", "", raw_notes, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or None
 
 
 def parse_slide_identifier(slide_ref_id: str, cue_id: str = "") -> Dict[str, Any]:
@@ -123,7 +148,7 @@ def classify_client_event(
                 if matched_slide is not None:
                     current_slide["title"] = matched_slide.get("title")
                     current_slide["content"] = matched_slide.get("content")
-                    current_slide["notes"] = matched_slide.get("notes")
+                    current_slide["notes"] = _clean_slide_notes(matched_slide.get("notes"))
                     current_slide["song_key"] = matched_slide.get("songKey")
 
     raw_cuelist = ev.get("cuelist") if isinstance(ev.get("cuelist"), dict) else None
@@ -266,6 +291,33 @@ class PresenterLiveMonitor:
         self._activated_machines: set[str] = set()
         self._presentation_source_cache: Dict[str, Tuple[float, Optional[str]]] = {}
         self._assembler = ChunkAssembler()
+        self._subscribers: set[queue.Queue] = set()
+
+    def subscribe_updates(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=32)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe_updates(self, q: queue.Queue) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def _notify_subscribers(self) -> None:
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(True)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(True)
+                except queue.Full:
+                    pass
 
     def ensure_started(self) -> None:
         with self._lock:
@@ -396,6 +448,7 @@ class PresenterLiveMonitor:
         if should_subscribe:
             self._subscribe_channel(self._machine_presence_channel(machine_id))
             self._subscribe_channel(self._machine_private_channel(machine_id))
+        self._notify_subscribers()
 
     def _remove_machine(self, machine_id: str) -> None:
         with self._lock:
@@ -406,6 +459,7 @@ class PresenterLiveMonitor:
         if existed:
             self._unsubscribe_channel(self._machine_presence_channel(machine_id))
             self._unsubscribe_channel(self._machine_private_channel(machine_id))
+            self._notify_subscribers()
 
     def _maybe_activate_machine(self, machine_id: str) -> None:
         pres_ch = self._machine_presence_channel(machine_id)
@@ -444,6 +498,7 @@ class PresenterLiveMonitor:
                 self._activated_machines.clear()
                 self._machines.clear()
             self._connected_event.set()
+            self._notify_subscribers()
             if socket_id:
                 self._subscribe_channel(self._account_channel())
             return
@@ -457,6 +512,7 @@ class PresenterLiveMonitor:
             with self._lock:
                 self._last_error = str(err_msg)
             logger.warning("Pusher error event: %s", err_msg)
+            self._notify_subscribers()
             return
 
         if event_name == "pusher_internal:subscription_succeeded":
@@ -511,6 +567,7 @@ class PresenterLiveMonitor:
                     entry["updated_at"] = entry["updated_at"] or now_iso
             if event_name == "client-event":
                 self._state_event.set()
+            self._notify_subscribers()
 
     def _run_loop(self) -> None:
         backoff = 2.0
@@ -536,6 +593,7 @@ class PresenterLiveMonitor:
                         self._pusher_state = "error"
                         self._last_error = str(error)
                     logger.warning("Pusher WebSocket error: %s", error)
+                    self._notify_subscribers()
 
                 def on_close(_ws, _status_code, _close_msg):
                     self._connected_event.clear()
@@ -546,6 +604,7 @@ class PresenterLiveMonitor:
                         self._socket_id = None
                         self._subscribed_channels.clear()
                         self._activated_machines.clear()
+                    self._notify_subscribers()
 
                 ws_app = self._ws_factory(
                     ws_url,
@@ -579,6 +638,7 @@ class PresenterLiveMonitor:
                     self._last_error = err_text
                     self._ws = None
                 logger.warning("Pusher live monitor connection failed: %s", err_text)
+                self._notify_subscribers()
                 if status_code in (401, 403):
                     wait_seconds = max(backoff, 30.0)
                     backoff = min(wait_seconds * 2.0, 300.0)
@@ -612,6 +672,87 @@ class PresenterLiveMonitor:
         if not sent:
             return False
         return self._state_event.wait(timeout=timeout)
+
+    def send_command(
+        self,
+        action: str,
+        params: Optional[Dict[str, Any]] = None,
+        machine_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send a validated remote-control client-command to Presenter over Pusher."""
+        if not isinstance(action, str) or action not in ALLOWED_COMMANDS:
+            raise ValueError(f"Unsupported or disallowed action: {action}")
+
+        p = params if isinstance(params, dict) else {}
+
+        with self._lock:
+            target_id = self._select_machine_id(machine_id)
+            if not target_id:
+                raise RuntimeError("No Presenter desktop machine is currently online.")
+            st_copy = dict(self._machine_states.get(target_id) or {})
+
+        if action in ("activate", "next", "previous"):
+            payload: Dict[str, Any] = {"action": action}
+        elif action == "clearScreen":
+            payload = {"action": "clearScreen"}
+            layer = p.get("layer")
+            if layer == "foreground":
+                payload["keepBackground"] = True
+            elif layer == "background":
+                payload["keepForeground"] = True
+            elif layer in (None, "", "all"):
+                if "keepBackground" in p:
+                    payload["keepBackground"] = bool(p["keepBackground"])
+                if "keepForeground" in p:
+                    payload["keepForeground"] = bool(p["keepForeground"])
+            else:
+                raise ValueError(f"Unsupported clearScreen layer: {layer}")
+        elif action == "fireCue":
+            cue_id = p.get("id")
+            if not cue_id and p.get("index") is not None:
+                try:
+                    idx = int(p["index"]) - 1
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid cue index.")
+                cuelist_event = st_copy.get("cuelist_event")
+                if isinstance(cuelist_event, list) and 0 <= idx < len(cuelist_event):
+                    entry = cuelist_event[idx]
+                    if isinstance(entry, dict):
+                        cue_id = entry.get("id")
+            if not cue_id:
+                raise ValueError("fireCue requires a valid 'id' or resolvable 1-based 'index'.")
+            payload = {"action": "fireCue", "id": str(cue_id)}
+        elif action == "fireSlide":
+            slide_id = p.get("id")
+            if not slide_id and p.get("number") is not None:
+                try:
+                    idx = int(p["number"]) - 1
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid slide number.")
+                slides_event = st_copy.get("slides_event")
+                slides_list = slides_event.get("slides") if isinstance(slides_event, dict) else None
+                if isinstance(slides_list, list) and 0 <= idx < len(slides_list):
+                    entry = slides_list[idx]
+                    if isinstance(entry, dict):
+                        slide_id = entry.get("id")
+            if not slide_id:
+                raise ValueError("fireSlide requires a valid 'id' or resolvable 1-based 'number'.")
+            payload = {"action": "fireSlide", "id": str(slide_id)}
+        elif action in ("alert", "stageAlert"):
+            payload = {"action": action, "value": str(p.get("value", ""))}
+        elif action == "media":
+            payload = {**p, "action": "media"}
+        else:
+            raise ValueError(f"Unsupported or disallowed action: {action}")
+
+        ok = self._send_ws(
+            "client-command",
+            payload,
+            channel=self._machine_private_channel(target_id),
+        )
+        if not ok:
+            raise RuntimeError("Failed to send command over Pusher WebSocket.")
+        return {"machine_id": target_id, "command": payload}
 
     def _resolve_presentation_source(self, presentation_id: Optional[str]) -> Optional[str]:
         if not presentation_id:
@@ -697,6 +838,8 @@ class PresenterLiveMonitor:
                 "countdown": None,
                 "preview": None,
                 "presenter_version": None,
+                "cuelist_items": [],
+                "current_cue_slides": [],
                 "updated_at": None,
                 "machines": machines_list,
                 "last_error": last_error,
@@ -705,6 +848,31 @@ class PresenterLiveMonitor:
         client_event = st_copy.get("client_event")
         slides_event = st_copy.get("slides_event")
         cuelist_event = st_copy.get("cuelist_event")
+
+        cuelist_items: List[Dict[str, Any]] = []
+        if isinstance(cuelist_event, list):
+            for entry in cuelist_event:
+                if isinstance(entry, dict):
+                    cuelist_items.append({
+                        "id": entry.get("id"),
+                        "name": entry.get("name"),
+                        "type": entry.get("type"),
+                    })
+
+        current_cue_slides: List[Dict[str, Any]] = []
+        raw_cue_id = ""
+        if isinstance(client_event, dict) and isinstance(client_event.get("current_cue"), dict):
+            raw_cue_id = str(client_event["current_cue"].get("id") or "")
+        if isinstance(slides_event, dict) and str(slides_event.get("cue") or "") == raw_cue_id:
+            slides_list = slides_event.get("slides")
+            if isinstance(slides_list, list):
+                for idx, entry in enumerate(slides_list):
+                    if isinstance(entry, dict):
+                        current_cue_slides.append({
+                            "id": entry.get("id"),
+                            "title": entry.get("title"),
+                            "number": idx + 1,
+                        })
 
         presentation_source = None
         if isinstance(client_event, dict):
@@ -725,6 +893,8 @@ class PresenterLiveMonitor:
             "machine_count": len(machines_list),
             "active_machine": machine_info,
             **normalized,
+            "cuelist_items": cuelist_items,
+            "current_cue_slides": current_cue_slides,
             "updated_at": st_copy.get("updated_at"),
             "machines": machines_list,
             "last_error": last_error,

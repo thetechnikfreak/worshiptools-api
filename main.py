@@ -1,12 +1,14 @@
+import json
 import logging
 import os
+import queue
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import yaml
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request, stream_with_context
 
 from ct_client import ChurchToolsClient
 from pusher_live import PresenterLiveMonitor
@@ -574,6 +576,92 @@ def get_live_state():
     )
     return jsonify({"success": True, **state_data})
 
+
+@app.route("/api/live/command", methods=["POST"])
+def send_live_command():
+    """
+    Send a remote-control client-command to WorshipTools Presenter via Pusher.
+    JSON body:
+      { "action": "next" | "previous" | "activate" | "clearScreen" | "fireCue" | "fireSlide" | "alert" | "stageAlert" | "media",
+        "machine_id": "<optional>",
+        "params": { ... }  # optional; top-level extra fields are also forwarded as params }
+    """
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "JSON object body required."}), 400
+
+    action = data.get("action")
+    if not action or not isinstance(action, str):
+        return jsonify({"success": False, "error": "Missing required string field 'action'."}), 400
+
+    machine_id = data.get("machine_id") or None
+    params = {}
+    if isinstance(data.get("params"), dict):
+        params.update(data["params"])
+    for k, v in data.items():
+        if k not in ("action", "machine_id", "params"):
+            params[k] = v
+
+    was_connected = live_monitor.get_state().get("connected", False)
+    live_monitor.ensure_started()
+    if not was_connected:
+        live_monitor.wait_until_connected(timeout=2.0)
+
+    try:
+        result = live_monitor.send_command(action=action, params=params, machine_id=machine_id)
+        return jsonify({"success": True, **result})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except RuntimeError as e:
+        return jsonify({"success": False, "error": str(e)}), 409
+
+
+@app.route("/api/live/stream", methods=["GET"])
+def stream_live_state():
+    """
+    Stream live Presenter state changes over Server-Sent Events (SSE).
+    Query params:
+      ?machine_id=<id>: Select a specific Presenter desktop machine.
+    """
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+
+    machine_id = request.args.get("machine_id") or None
+    live_monitor.ensure_started()
+
+    def generate():
+        q = live_monitor.subscribe_updates()
+        try:
+            initial = {"success": True, **live_monitor.get_state(machine_id=machine_id)}
+            yield f"event: state\ndata: {json.dumps(initial)}\n\n"
+            while True:
+                try:
+                    q.get(timeout=15.0)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+                payload = {"success": True, **live_monitor.get_state(machine_id=machine_id)}
+                yield f"event: state\ndata: {json.dumps(payload)}\n\n"
+        finally:
+            live_monitor.unsubscribe_updates(q)
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
 def _background_loop():
     while True:
         try:
@@ -599,7 +687,7 @@ if __name__ == "__main__":
     try:
         from waitress import serve
         logging.info(f"Starting production server on port {port}...")
-        serve(app, host='0.0.0.0', port=port)
+        serve(app, host='0.0.0.0', port=port, threads=16)
     except ImportError:
         logging.warning("waitress not installed, falling back to Flask dev server")
         app.run(host='0.0.0.0', port=port)

@@ -785,3 +785,119 @@ def test_monitor_slow_backoff_on_401(monkeypatch):
     assert state["connected"] is False
     assert state["pusher_state"] == "error"
     assert "Missing required scope." in state["last_error"]
+
+
+def test_clean_slide_notes_strips_empty_chord_style():
+    cue_id = "c1"
+    slide_ref = "c1-s1-slide-1"
+    ev = {
+        "current_cue": {"id": cue_id, "name": "Song", "foreground": {"type": "text"}, "background": {"type": ""}},
+        "current_slide": {"id": slide_ref},
+    }
+    boilerplate_notes = '<div class="chord-sheet"></div>\n<style>.wtSongPage { color: red; }</style>'
+    slides_empty = {"cue": cue_id, "slides": [{"id": slide_ref, "title": "V1", "content": "Hi", "notes": boilerplate_notes}]}
+    res_empty = classify_client_event(ev, slides_event=slides_empty)
+    assert res_empty["current_slide"]["notes"] is None
+
+    slides_text = {"cue": cue_id, "slides": [{"id": slide_ref, "title": "V1", "content": "Hi", "notes": "<style>p{}</style><p>Capo 2 &amp; slow</p>"}]}
+    res_text = classify_client_event(ev, slides_event=slides_text)
+    assert res_text["current_slide"]["notes"] == "Capo 2 & slow"
+
+
+def test_monitor_send_command_and_subscriber_wakeup(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    mon = PresenterLiveMonitor(api)
+    sent_frames = []
+    mon._ws = SimpleNamespace(send=lambda raw: sent_frames.append(json.loads(raw)), close=lambda: None)
+
+    # Offline -> RuntimeError
+    with pytest.raises(RuntimeError):
+        mon.send_command("next")
+
+    # Register online machine and seed cuelist/slides
+    sub_q = mon.subscribe_updates()
+    mon._machines["pc-1"] = {"id": "pc-1", "name": "FOH"}
+    mon._machine_states["pc-1"] = {
+        "client_event": {"current_cue": {"id": "cue-1"}},
+        "cuelist_event": [{"id": "cue-1", "name": "Intro", "type": "slides"}, {"id": "cue-2", "name": "Song 1", "type": "text"}],
+        "slides_event": {"cue": "cue-1", "slides": [{"id": "cue-1-s1-slide-1", "title": "S1"}, {"id": "cue-1-s2-slide-2", "title": "S2"}]},
+        "updated_at": "2026-12-16T15:00:00Z",
+    }
+
+    assert mon.send_command("next")["command"] == {"action": "next"}
+    assert mon.send_command("previous")["command"] == {"action": "previous"}
+    assert mon.send_command("clearScreen", {"layer": "all"})["command"] == {"action": "clearScreen"}
+    assert mon.send_command("clearScreen", {"layer": "foreground"})["command"] == {"action": "clearScreen", "keepBackground": True}
+    assert mon.send_command("clearScreen", {"layer": "background"})["command"] == {"action": "clearScreen", "keepForeground": True}
+    assert mon.send_command("fireCue", {"id": "cue-9"})["command"] == {"action": "fireCue", "id": "cue-9"}
+    assert mon.send_command("fireCue", {"index": 2})["command"] == {"action": "fireCue", "id": "cue-2"}
+    assert mon.send_command("fireSlide", {"id": "custom-s"})["command"] == {"action": "fireSlide", "id": "custom-s"}
+    assert mon.send_command("fireSlide", {"number": 2})["command"] == {"action": "fireSlide", "id": "cue-1-s2-slide-2"}
+    assert mon.send_command("alert", {"value": "Nursery 2"})["command"] == {"action": "alert", "value": "Nursery 2"}
+    assert mon.send_command("stageAlert", {"value": "Wrap up"})["command"] == {"action": "stageAlert", "value": "Wrap up"}
+
+    with pytest.raises(ValueError):
+        mon.send_command("logout")
+    with pytest.raises(ValueError):
+        mon.send_command("unknownCmd")
+
+    # Lightweight cuelist_items / current_cue_slides included in get_state()
+    state = mon.get_state()
+    assert len(state["cuelist_items"]) == 2
+    assert state["cuelist_items"][1]["name"] == "Song 1"
+    assert len(state["current_cue_slides"]) == 2
+    assert state["current_cue_slides"][1]["number"] == 2
+
+    # Subscriber wakes up on client-event
+    mon._handle_message(json.dumps({
+        "event": "client-event",
+        "channel": "private-acc-123.pc-1",
+        "data": json.dumps({"current_cue": {"id": "cue-1", "foreground": {"type": "text"}}}),
+    }))
+    assert sub_q.get_nowait() is True
+    mon.unsubscribe_updates(sub_q)
+
+
+def test_flask_live_command_and_stream_endpoints(monkeypatch):
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-token")
+    monkeypatch.setenv("WORSHIPTOOLS_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("SYNC_API_KEY", "secret-key")
+    monkeypatch.setenv("CT_URL", "https://example.church.tools")
+    monkeypatch.setenv("CT_TOKEN", "ct-test")
+
+    if "main" in sys.modules:
+        main_mod = importlib.reload(sys.modules["main"])
+    else:
+        main_mod = importlib.import_module("main")
+
+    client = main_mod.app.test_client()
+    hdr = {"Authorization": "Bearer secret-key"}
+
+    assert client.post("/api/live/command", json={"action": "next"}).status_code == 401
+    assert client.get("/api/live/stream").status_code == 401
+
+    with patch.object(main_mod.live_monitor, "ensure_started"), \
+         patch.object(main_mod.live_monitor, "wait_until_connected", return_value=True), \
+         patch.object(main_mod.live_monitor, "get_state", return_value={"connected": True, "slide_type": "song"}):
+        with patch.object(main_mod.live_monitor, "send_command", return_value={"machine_id": "pc-1", "command": {"action": "next"}}):
+            r_ok = client.post("/api/live/command", json={"action": "next"}, headers=hdr)
+            assert r_ok.status_code == 200
+            assert r_ok.get_json()["success"] is True
+
+        with patch.object(main_mod.live_monitor, "send_command", side_effect=ValueError("Unsupported or disallowed action: logout")):
+            r_bad = client.post("/api/live/command", json={"action": "logout"}, headers=hdr)
+            assert r_bad.status_code == 400
+
+        with patch.object(main_mod.live_monitor, "send_command", side_effect=RuntimeError("No Presenter desktop machine is currently online.")):
+            r_off = client.post("/api/live/command", json={"action": "next"}, headers=hdr)
+            assert r_off.status_code == 409
+
+        r_sse = client.get("/api/live/stream", headers=hdr, buffered=False)
+        assert r_sse.status_code == 200
+        assert r_sse.mimetype == "text/event-stream"
+        first_chunk = next(r_sse.response).decode("utf-8")
+        assert first_chunk.startswith("event: state\ndata: ")
+        payload = json.loads(first_chunk.split("data: ", 1)[1].strip())
+        assert payload["success"] is True
+        assert payload["slide_type"] == "song"
+        r_sse.close()

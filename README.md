@@ -290,6 +290,22 @@ Liefert den aktuellen Live-Zustand des verbundenen WorshipTools-Presenter-Rechne
   }
   ```
 
+#### `GET /api/live/stream`
+Liefert Live-Status-Updates in Echtzeit als **Server-Sent Events (`text/event-stream`)** — ideal für das Bitfocus Companion Plugin.
+- Sendet sofort ein initiales `event: state`-Paket sowie bei jeder Status-, Cue- oder Folienänderung.
+- Sendet alle 15 Sekunden ein `: keepalive`-Kommentar.
+- Optionaler Query-Parameter: `?machine_id=<id>`.
+
+#### `POST /api/live/command`
+Sendet einen Remote-Befehl (`client-command`) über Pusher an die aktive Presenter-Instanz (`logout` ist aus Sicherheitsgründen blockiert).
+- **Beispiel-Body:**
+  ```json
+  { "action": "next" }
+  ```
+- **Unterstützte Aktionen:** `next`, `previous`, `activate`, `clearScreen` (`layer`: `"all"` | `"foreground"` | `"background"`), `fireCue` (`id` oder 1-basierter `index`), `fireSlide` (`id` oder 1-basierte `number`), `alert` (`value`), `stageAlert` (`value`), `media`.
+- **Optional:** `"machine_id"` zur Auswahl eines bestimmten Presenter-PCs.
+- **Statuscodes:** `200` gesendet, `400` ungültige/blockierte Aktion, `401` fehlender/falscher `SYNC_API_KEY`, `409` kein Presenter-PC online.
+
 ---
 
 ## 6. Linux Headless Folien-Rendering

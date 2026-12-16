@@ -14,6 +14,8 @@ service_types:
 default_template: "Gottesdienst"
 
 sync:
+  # WorshipTools-Änderungen (cuelists & songs) werden in Echtzeit über den Firestore-Listener synchronisiert.
+  # Dieses Intervall dient als Fallback für ChurchTools -> WorshipTools sowie Team-Zuweisungen (z. B. 600-900 s).
   interval_seconds: 120        # Hintergrund-Sync alle 2 Minuten
   tie_window_seconds: 60       # Zeitfenster bei gleichzeitigen Änderungen (CT hat Vorrang)
   delete_mode: "off"           # Optionen: "off" (sicher), "ct_only", "both"

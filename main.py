@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, stream_with_context
 
 from ct_client import ChurchToolsClient
+from firestore_listener import FirestoreSyncListener
 from pusher_live import PresenterLiveMonitor
 from sync.domains.services import ServicesSyncDomain
 from sync.domains.setlist import SetlistSyncDomain
@@ -74,11 +75,13 @@ live_monitor = PresenterLiveMonitor(
 sync_lock = threading.Lock()
 last_sync_result = {}
 
+
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
-def run_full_sync(dry_run=False):
+
+def run_full_sync(dry_run=False, trigger="manual"):
     global last_sync_result
     if not sync_lock.acquire(blocking=False):
         return {"status": "already_running"}
@@ -129,6 +132,7 @@ def run_full_sync(dry_run=False):
         finished_at = datetime.now(ZoneInfo("UTC")).isoformat()
         summary = {
             "status": "success",
+            "trigger": trigger,
             "started_at": started_at,
             "finished_at": finished_at,
             "dry_run": dry_run,
@@ -144,14 +148,24 @@ def run_full_sync(dry_run=False):
     finally:
         sync_lock.release()
 
+
+firestore_listener = FirestoreSyncListener(
+    wt_api,
+    on_change=lambda info: run_full_sync(dry_run=False, trigger=info.get("trigger", "firestore")),
+    debounce_seconds=float(os.environ.get("FIRESTORE_SYNC_DEBOUNCE_SECONDS", "4")),
+    is_sync_running=lambda: sync_lock.locked(),
+)
+
+
 @app.route("/api/sync", methods=["POST", "GET"])
 @app.route("/api/sync-churchtools", methods=["POST", "GET"])
 def trigger_sync():
     if not check_auth():
         return jsonify({"success": False, "error": "Unauthorized"}), 401
     dry = request.args.get("dry_run") == "1"
-    res = run_full_sync(dry_run=dry)
+    res = run_full_sync(dry_run=dry, trigger="manual")
     return jsonify({"success": True, **res})
+
 
 @app.route("/api/sync/status", methods=["GET"])
 def sync_status():
@@ -160,7 +174,8 @@ def sync_status():
     return jsonify({
         "success": True,
         "last_sync": last_sync_result,
-        "is_locked": sync_lock.locked()
+        "is_locked": sync_lock.locked(),
+        "firestore_listener": firestore_listener.get_status(),
     })
 
 @app.route("/api/upload", methods=["POST"])
@@ -667,7 +682,7 @@ def _background_loop():
         try:
             config = load_config()
             interval = int(config.get("sync", {}).get("interval_seconds", 900))
-            run_full_sync(dry_run=False)
+            run_full_sync(dry_run=False, trigger="scheduled")
         except Exception as e:
             logging.error(f"Background sync error: {e}", exc_info=True)
             interval = 60
@@ -679,6 +694,8 @@ if __name__ == "__main__":
     )
     # Start background sync thread only when running directly
     threading.Thread(target=_background_loop, daemon=True).start()
+    if os.environ.get("ENABLE_FIRESTORE_LISTENER", "1") != "0":
+        firestore_listener.ensure_started()
     if os.environ.get("ENABLE_LIVE_MONITOR", "1") != "0":
         live_monitor.ensure_started()
 

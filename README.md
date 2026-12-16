@@ -127,6 +127,10 @@ SYNC_API_KEY=
 PORT=5000
 SYNC_STATE_DB=/data/sync_state.sqlite
 CONFIG_PATH=config.yaml
+
+# Optional: Firestore Echtzeit-Listener (WorshipTools -> ChurchTools)
+ENABLE_FIRESTORE_LISTENER=1
+FIRESTORE_SYNC_DEBOUNCE_SECONDS=4
 ```
 
 > **Tipp zum ChurchTools-Token:** Du findest deinen Login-Token in ChurchTools unter deinem Benutzerprofil ➔ Einstellungen ➔ Berechtigungen / API-Token.
@@ -255,7 +259,8 @@ curl -X POST http://localhost:5000/api/upload-urls \
 ### Synchronisations-Steuerung
 
 - **`POST /api/sync`**: Löst sofort einen manuellen Synchronisationslauf aus (`?dry_run=1` für Trockenlauf).
-- **`GET /api/sync/status`**: Zeigt den Status und das Ergebnis des letzten Laufs an.
+- **`GET /api/sync/status`**: Zeigt den Status und das Ergebnis des letzten Laufs sowie den `firestore_listener`-Status (`connected`, `state`, `ready_collections`, `changes_detected`, `self_writes_ignored`, `syncs_triggered`, `last_error`) an.
+- **Echtzeit-Sync (WorshipTools → ChurchTools):** Ein persistenter Firestore WebChannel-Listener überwacht `cuelists` und `songs` und löst nach Änderungen automatisch einen entprellten Sync aus (Standard: `4 s`, konfigurierbar über `FIRESTORE_SYNC_DEBOUNCE_SECONDS`, deaktivierbar mit `ENABLE_FIRESTORE_LISTENER=0`). Eigene Schreibvorgänge der API werden über `client.id` ignoriert. Das periodische `sync.interval_seconds` in `config.yaml` kann dadurch als Fallback für ChurchTools → WorshipTools und Team-Zuweisungen optional deutlich erhöht werden (z. B. `600`–`900`).
 
 ---
 

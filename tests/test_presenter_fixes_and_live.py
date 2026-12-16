@@ -17,6 +17,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from firestore_listener import FirestoreSyncListener, WebChannelFrameParser
 from pusher_live import ChunkAssembler, PresenterLiveMonitor, classify_client_event, parse_slide_identifier
 from sync.domains.setlist import SetlistSyncDomain
 from worshiptools_api import UPLOAD_CHUNK_SIZE, Worshiptools_API
@@ -907,3 +908,199 @@ def test_flask_live_command_and_stream_endpoints(monkeypatch):
         assert payload["success"] is True
         assert payload["slide_type"] == "song"
         r_sse.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. FirestoreSyncListener & WebChannelFrameParser tests
+# ---------------------------------------------------------------------------
+
+def test_webchannel_frame_parser_chunks_utf8_and_emoji():
+    parser = WebChannelFrameParser()
+
+    payload1 = json.dumps([[1, [{"targetChange": {"targetChangeType": "CURRENT", "targetIds": [2]}}]]], ensure_ascii=False)
+    # Include umlauts and astral emoji (U+1F3B5 is 2 UTF-16 code units, 1 Python char)
+    payload2 = json.dumps([[2, [{"documentChange": {"title": "Freue dich, Welt! 🎵"}}]]], ensure_ascii=False)
+    utf16_len2 = len(payload2.encode("utf-16-le")) // 2
+
+    raw = f"{len(payload1)}\n{payload1}\r\n{utf16_len2}\n{payload2}"
+
+    # Feed in small chunks across frame boundaries and inside multi-byte text
+    collected = []
+    for i in range(0, len(raw), 11):
+        collected.extend(parser.feed(raw[i:i + 11]))
+
+    assert len(collected) == 2
+    assert collected[0][0] == 1
+    assert collected[0][1][0]["targetChange"]["targetChangeType"] == "CURRENT"
+    assert collected[1][0] == 2
+    assert collected[1][1][0]["documentChange"]["title"] == "Freue dich, Welt! 🎵"
+    assert parser.last_aid == 2
+
+
+def test_firestore_listener_suppresses_initial_snapshot_and_debounces_changes(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api.get_write_metadata = MagicMock(return_value={"client": {"id": "our-api-client", "name": "Presenter"}})
+
+    triggered = []
+    listener = FirestoreSyncListener(
+        api,
+        on_change=lambda info: triggered.append(info),
+        debounce_seconds=0.05,
+    )
+
+    # Initial doc before CURRENT must be ignored
+    listener._handle_listen_event({
+        "documentChange": {
+            "document": {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/cuelists/svc-1",
+                "fields": {"client": {"mapValue": {"fields": {"id": {"stringValue": "presenter-pc"}}}}},
+            },
+            "targetIds": [2],
+        }
+    })
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "CURRENT", "targetIds": [2]}})
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "CURRENT", "targetIds": [4]}})
+    assert listener.wait_until_ready(timeout=0.5) is True
+    assert listener.get_status()["changes_detected"] == 0
+    assert triggered == []
+
+    # Rapid post-CURRENT edits coalesce into a single trigger
+    listener._handle_listen_event({
+        "documentChange": {
+            "document": {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/cuelists/svc-2",
+                "fields": {"client": {"mapValue": {"fields": {"id": {"stringValue": "presenter-pc"}}}}},
+            },
+            "targetIds": [2],
+        }
+    })
+    listener._handle_listen_event({
+        "documentDelete": {
+            "document": "projects/p/databases/(default)/documents/accounts/acc-123/songs/song-9",
+            "removedTargetIds": [4],
+        }
+    })
+    time.sleep(0.18)
+    assert len(triggered) == 1
+    assert triggered[0]["collections"] == ["cuelists", "songs"]
+    assert triggered[0]["trigger"] == "firestore:cuelists,songs"
+    assert listener.get_status()["syncs_triggered"] == 1
+    assert listener.get_status()["changes_detected"] == 2
+    listener.stop()
+
+
+def test_firestore_listener_ignores_own_client_writes(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api.get_write_metadata = MagicMock(return_value={"client": {"id": "our-api-client", "name": "Presenter"}})
+
+    triggered = []
+    listener = FirestoreSyncListener(api, on_change=lambda info: triggered.append(info), debounce_seconds=0.05)
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "CURRENT", "targetIds": [2, 4]}})
+
+    # Own write -> ignored
+    listener._handle_listen_event({
+        "documentChange": {
+            "document": {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/cuelists/svc-self",
+                "fields": {"client": {"mapValue": {"fields": {"id": {"stringValue": "our-api-client"}}}}},
+            },
+            "targetIds": [2],
+        }
+    })
+    # External write -> triggers
+    listener._handle_listen_event({
+        "documentChange": {
+            "document": {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/cuelists/svc-ext",
+                "fields": {"client": {"mapValue": {"fields": {"id": {"stringValue": "other-presenter"}}}}},
+            },
+            "targetIds": [2],
+        }
+    })
+    time.sleep(0.15)
+    status = listener.get_status()
+    assert status["self_writes_ignored"] == 1
+    assert status["changes_detected"] == 1
+    assert len(triggered) == 1
+    assert triggered[0]["documents"] == ["cuelists/svc-ext"]
+    listener.stop()
+
+
+def test_firestore_listener_resume_token_and_reset(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    mock_session = MagicMock()
+    handshake_resp = requests.Response()
+    handshake_resp.status_code = 200
+    handshake_resp.headers["X-HTTP-Session-Id"] = "gs-123"
+    handshake_resp._content = b'30\n[[0,["c","SID_ABC","",8,15]]]\n'
+    mock_session.post.return_value = handshake_resp
+
+    listener = FirestoreSyncListener(api, on_change=lambda _info: None, session=mock_session)
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "CURRENT", "targetIds": [2], "resumeToken": "tok-cuelists"}})
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "CURRENT", "targetIds": [4], "resumeToken": "tok-songs"}})
+
+    sid, gs = listener._open_channel("fb-jwt")
+    assert sid == "SID_ABC"
+    assert gs == "gs-123"
+    sent_data = mock_session.post.call_args.kwargs["data"]
+    req0 = json.loads(sent_data["req0___data__"])
+    req1 = json.loads(sent_data["req1___data__"])
+    assert req0["addTarget"]["resumeToken"] == "tok-cuelists"
+    assert req1["addTarget"]["resumeToken"] == "tok-songs"
+
+    # Delta right after reconnect still triggers because target stayed in _ever_reached_current
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "RESET", "targetIds": [2]}})
+    assert 2 not in listener._ever_reached_current
+    assert 2 not in listener._resume_tokens
+    assert 4 in listener._ever_reached_current
+    assert listener._resume_tokens[4] == "tok-songs"
+    listener.stop()
+
+
+def test_firestore_listener_defers_while_sync_running(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api.get_write_metadata = MagicMock(return_value={"client": {"id": "our-api-client"}})
+
+    running = {"flag": True}
+    triggered = []
+    listener = FirestoreSyncListener(
+        api,
+        on_change=lambda info: triggered.append(info),
+        debounce_seconds=0.05,
+        is_sync_running=lambda: running["flag"],
+    )
+    listener._handle_listen_event({"targetChange": {"targetChangeType": "CURRENT", "targetIds": [2]}})
+    listener._pending_collections.add("cuelists")
+    listener._pending_docs.append("cuelists/svc-1")
+
+    listener._fire_trigger()
+    assert triggered == []
+    assert listener._debounce_timer is not None
+    # Cancel real 1s timer and fire once sync finishes
+    listener._debounce_timer.cancel()
+    running["flag"] = False
+    listener._fire_trigger()
+    assert len(triggered) == 1
+    assert triggered[0]["collections"] == ["cuelists"]
+    listener.stop()
+
+
+def test_flask_sync_status_includes_firestore_listener(monkeypatch):
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-token")
+    monkeypatch.setenv("WORSHIPTOOLS_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("SYNC_API_KEY", "secret-key")
+    monkeypatch.setenv("CT_URL", "https://example.church.tools")
+    monkeypatch.setenv("CT_TOKEN", "ct-test")
+
+    if "main" in sys.modules:
+        main_mod = importlib.reload(sys.modules["main"])
+    else:
+        main_mod = importlib.import_module("main")
+
+    client = main_mod.app.test_client()
+    r = client.get("/api/sync/status", headers={"Authorization": "Bearer secret-key"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["success"] is True
+    assert "firestore_listener" in body
+    assert body["firestore_listener"]["collections"] == ["cuelists", "songs"]

@@ -259,6 +259,38 @@ curl -X POST http://localhost:5000/api/upload-urls \
 
 ---
 
+### Live-Status aus WorshipTools Presenter (Pusher)
+
+#### `GET /api/live/state`
+Liefert den aktuellen Live-Zustand des verbundenen WorshipTools-Presenter-Rechners in Echtzeit über Pusher (derselbe Kanal wie Presenter Remote / Stage Display).
+
+- **Query-Parameter:**
+  - `?machine_id=<id>`: Fragt gezielt einen bestimmten Presenter-Rechner ab (Standard: zuletzt aktiver Rechner).
+  - `?refresh=1`: Sendet `client-command` `activate` an Presenter und wartet kurz (bis 1,5 s) auf eine frische Antwort.
+  - `?include_raw=1`: Hängt die unverarbeiteten Payloads (`client_event`, `slides`, `cuelist`) unter `raw` an.
+- **Mögliche `slide_type`-Werte:** `song` (`text`), `presentation` (`slides` / `presentation`), `bible` (`bible`), `media` (`media`), `web` (`web`), `web_video` (`webVid`), `live_video` (`liveVid`), `lyric_video` (`sslvid`), `blank`, `offline`.
+- **Beispiel-Response:**
+  ```json
+  {
+    "success": true,
+    "connected": true,
+    "pusher_state": "connected",
+    "presenter_online": true,
+    "machine_count": 1,
+    "is_live": true,
+    "slide_type": "song",
+    "raw_type": "text",
+    "foreground_type": "text",
+    "background_type": "media",
+    "presentation_source": null,
+    "cuelist": { "id": "<serviceId>", "name": "Gottesdienst" },
+    "current_cue": { "id": "<cueId>", "name": "Amazing Grace", "song_id": "<songId>" },
+    "current_slide": { "id": "<cueId>-<slideId>-slide-1", "slide_id": "<slideId>", "number": 1, "total": 4 }
+  }
+  ```
+
+---
+
 ## 6. Linux Headless Folien-Rendering
 
 WorshipTools Presenter benötigt für jede PowerPoint-Präsentation hochauflösende Einzelbilder (`slide_id.jpg`) und Thumbnails (`slide_id_thumbnail.jpg`).

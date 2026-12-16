@@ -1,0 +1,658 @@
+import base64
+import importlib
+import io
+import json
+import os
+import sys
+import time
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from PIL import Image
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from pusher_live import ChunkAssembler, PresenterLiveMonitor, classify_client_event, parse_slide_identifier
+from sync.domains.setlist import SetlistSyncDomain
+from worshiptools_api import UPLOAD_CHUNK_SIZE, Worshiptools_API
+
+
+def _make_jwt(exp_offset_seconds: int) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"exp": int(time.time()) + exp_offset_seconds}).encode()
+    ).decode().rstrip("=")
+    return f"{header}.{payload}.sig"
+
+
+def _make_wt_api(monkeypatch) -> Worshiptools_API:
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-wt-token")
+    api = Worshiptools_API("u@example.com", "pw", "acc-123")
+    api.firebase_token = _make_jwt(3600)
+    api._firebase_config = {"apiKey": "test-api-key", "storageBucket": "we-data"}
+    api.storage_bucket = "we-data"
+    return api
+
+
+def _make_jpeg_bytes(size=(16, 9)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=(30, 60, 90)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_synthetic_pptx() -> bytes:
+    """
+    Create a minimal in-memory .pptx with:
+      - slide1 (visible) with notesSlide1 containing body note + sldNum placeholder (ignored)
+      - slide2 (hidden, show="0") with notesSlide2 (must be skipped)
+      - slide3 (visible) with notesSlide3 containing multi-paragraph note
+    """
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(
+            "ppt/presentation.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldIdLst>
+                <p:sldId id="256" r:id="rId1"/>
+                <p:sldId id="257" r:id="rId2"/>
+                <p:sldId id="258" r:id="rId3"/>
+              </p:sldIdLst>
+            </p:presentation>""",
+        )
+        z.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+              <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/>
+            </Relationships>""",
+        )
+        z.writestr(
+            "ppt/slides/slide1.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        z.writestr(
+            "ppt/slides/slide2.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" show="0"/>',
+        )
+        z.writestr(
+            "ppt/slides/slide3.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        for num, target in [(1, "../notesSlides/notesSlide1.xml"), (2, "../notesSlides/notesSlide2.xml"), (3, "../notesSlides/notesSlide3.xml")]:
+            z.writestr(
+                f"ppt/slides/_rels/slide{num}.xml.rels",
+                f"""<?xml version="1.0" encoding="UTF-8"?>
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="{target}"/>
+                </Relationships>""",
+            )
+        z.writestr(
+            "ppt/notesSlides/notesSlide1.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp>
+                  <p:nvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr>
+                  <p:txBody><a:p><a:r><a:t>IGNORED_IMG</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+                <p:sp>
+                  <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                  <p:txBody><a:p><a:r><a:t>First </a:t></a:r><a:r><a:t>note</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+                <p:sp>
+                  <p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+                  <p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+              </p:spTree></p:cSld>
+            </p:notes>""",
+        )
+        z.writestr(
+            "ppt/notesSlides/notesSlide2.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp>
+                  <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                  <p:txBody><a:p><a:r><a:t>HIDDEN_SLIDE_NOTE</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+              </p:spTree></p:cSld>
+            </p:notes>""",
+        )
+        z.writestr(
+            "ppt/notesSlides/notesSlide3.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp>
+                  <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                  <p:txBody>
+                    <a:p><a:r><a:t>Line A</a:t></a:r></a:p>
+                    <a:p><a:r><a:t>Line B</a:t></a:r></a:p>
+                  </p:txBody>
+                </p:sp>
+              </p:spTree></p:cSld>
+            </p:notes>""",
+        )
+    return buf.getvalue()
+
+
+def _make_resp(status=200, json_data=None, headers=None, content=b"{}"):
+    r = MagicMock()
+    r.status_code = status
+    r.headers = headers or {}
+    r.content = content if json_data is None else json.dumps(json_data).encode()
+    r.json.return_value = json_data if json_data is not None else {}
+    if status >= 400:
+        r.raise_for_status.side_effect = RuntimeError(f"HTTP {status}")
+    else:
+        r.raise_for_status.return_value = None
+    return r
+
+
+# ---------------------------------------------------------------------------
+# 1. Worshiptools_API tests
+# ---------------------------------------------------------------------------
+
+def test_get_write_metadata_uses_user_endpoint(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "user-uuid-42", "firstName": "Hannah"})
+
+    meta = api.get_write_metadata()
+
+    api._request_root.assert_called_once_with("GET", "user")
+    assert meta["user"] == {"id": "user-uuid-42", "name": "Hannah"}
+    assert meta["client"]["name"] == "Presenter 2026.1.15"
+    assert meta["client"]["id"]
+    assert api.firebase_uid == "user-uuid-42"
+
+    # Second call uses cache
+    api.get_write_metadata()
+    assert api._request_root.call_count == 1
+
+
+def test_create_service_uses_presenter_2026_schema(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-1", "firstName": "Lukas"})
+
+    captured = {}
+
+    def fake_post(url, headers=None, json=None):
+        captured["url"] = url
+        captured["json"] = json
+        return _make_resp(200, {"name": "created"})
+
+    with patch("worshiptools_api.requests.post", side_effect=fake_post):
+        api.create_service("st-1", ["2026-12-20T10:00:00Z"], name="4. Advent")
+
+    fields = captured["json"]["fields"]
+    data_fields = fields["data"]["mapValue"]["fields"]
+    assert data_fields["cuelist_status"]["integerValue"] == "1"
+    assert data_fields["cuelist_id"]["stringValue"] == ""
+    times = fields["service"]["mapValue"]["fields"]["times"]["arrayValue"]["values"]
+    assert times[0]["mapValue"]["fields"]["type"]["stringValue"] == ""
+    user_fields = fields["user"]["mapValue"]["fields"]
+    assert user_fields["id"]["stringValue"] == "u-1"
+    assert user_fields["name"]["stringValue"] == "Lukas"
+    client_fields = fields["client"]["mapValue"]["fields"]
+    assert client_fields["name"]["stringValue"] == "Planning"
+    assert client_fields["id"]["stringValue"]
+
+
+def test_resumable_upload_chunks_and_401_retry(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    payload = b"A" * (UPLOAD_CHUNK_SIZE + 500)
+    calls = []
+
+    def fake_post(url, headers=None, data=None):
+        calls.append((url, dict(headers or {}), data))
+        if len(calls) == 1:
+            return _make_resp(401)
+        if len(calls) == 2:
+            assert "name=accounts/acc-123/slides/p%201/my%20file.pptx" in url
+            assert headers["X-Goog-Upload-Protocol"] == "resumable"
+            assert headers["X-Goog-Upload-Command"] == "start"
+            assert headers["X-Goog-Upload-Header-Content-Length"] == str(len(payload))
+            return _make_resp(200, headers={"x-goog-upload-url": "https://upload.example/session"})
+        if len(calls) == 3:
+            assert headers["X-Goog-Upload-Command"] == "upload"
+            assert headers["X-Goog-Upload-Offset"] == "0"
+            assert len(data) == UPLOAD_CHUNK_SIZE
+            return _make_resp(200)
+        assert headers["X-Goog-Upload-Command"] == "upload, finalize"
+        assert headers["X-Goog-Upload-Offset"] == str(UPLOAD_CHUNK_SIZE)
+        assert len(data) == 500
+        return _make_resp(200, {"name": "finalized"})
+
+    with patch.object(api, "get_firebase_id_token", side_effect=["tok1", "tok2", "tok2"]) as mock_tok, \
+         patch("worshiptools_api.requests.post", side_effect=fake_post):
+        res = api._upload_to_firebase_storage(
+            "accounts/acc-123/slides/p 1/my file.pptx",
+            payload,
+            content_type="application/octet-stream",
+        )
+
+    assert res == {"name": "finalized"}
+    assert mock_tok.call_count == 2
+    assert calls[0][1]["Authorization"] == "Firebase tok1"
+    assert calls[1][1]["Authorization"] == "Firebase tok2"
+
+
+def test_resumable_upload_cancels_on_mid_failure(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    commands = []
+
+    def fake_post(url, headers=None, data=None):
+        commands.append(headers.get("X-Goog-Upload-Command"))
+        if len(commands) == 1:
+            return _make_resp(200, headers={"X-Goog-Upload-URL": "https://upload.example/cancel-me"})
+        if len(commands) == 2:
+            return _make_resp(500)
+        return _make_resp(200)
+
+    with patch("worshiptools_api.requests.post", side_effect=fake_post):
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            api._upload_to_firebase_storage("accounts/acc-123/file.bin", b"hello")
+
+    assert commands == ["start", "upload, finalize", "cancel"]
+
+
+def test_check_storage_quota(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+
+    with patch.object(api, "get_storage_stats", return_value={"used_bytes": 900, "quota_bytes": 1000}):
+        api._check_storage_quota(100)
+        with pytest.raises(ValueError, match="quota exceeded"):
+            api._check_storage_quota(101)
+
+    with patch.object(api, "get_storage_stats", return_value={"used_bytes": None, "quota_bytes": 1000}):
+        api._check_storage_quota(5000)
+
+
+def test_upload_media_presentation_pdf_omits_raw_pdf_and_fileurl(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-1", "firstName": "Mia"})
+    jpeg = _make_jpeg_bytes()
+
+    uploaded_paths = []
+    patched_payload = {}
+
+    def fake_upload(object_path, data_bytes, content_type="application/octet-stream", bucket=None):
+        uploaded_paths.append((object_path, content_type))
+        return {}
+
+    def fake_patch(url, headers=None, json=None):
+        patched_payload["json"] = json
+        return _make_resp(200, {"ok": True})
+
+    def fake_subproc(cmd, **kwargs):
+        # Simulate pdftoppm creating slide-1.jpg in the temp dir (last arg is .../slide)
+        prefix = cmd[-1]
+        with open(f"{prefix}-1.jpg", "wb") as f:
+            f.write(jpeg)
+        return SimpleNamespace(returncode=0)
+
+    with patch("shutil.which", return_value="/usr/bin/pdftoppm"), \
+         patch("subprocess.run", side_effect=fake_subproc), \
+         patch.object(api, "_check_storage_quota") as mock_quota, \
+         patch.object(api, "_upload_to_firebase_storage", side_effect=fake_upload), \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch):
+        info = api.upload_media_presentation("Canva.pdf", b"%PDF-1.7 fake pdf", media_id="pres-pdf-1")
+
+    assert info["id"] == "pres-pdf-1"
+    assert info["slides"] == 1
+    assert mock_quota.called
+    # Must NOT upload the raw .pdf file
+    assert all(not path.endswith(".pdf") for path, _ in uploaded_paths)
+    assert len(uploaded_paths) == 2
+    assert any(path.endswith(".jpg") and not path.endswith("_thumbnail.jpg") for path, _ in uploaded_paths)
+    assert any(path.endswith("_thumbnail.jpg") for path, _ in uploaded_paths)
+
+    ext_fields = patched_payload["json"]["fields"]["data"]["mapValue"]["fields"]["external"]["mapValue"]["fields"]
+    assert ext_fields == {"source": {"stringValue": "pdf"}}
+    assert patched_payload["json"]["fields"]["user"]["mapValue"]["fields"]["name"]["stringValue"] == "Mia"
+
+
+def test_upload_media_presentation_pptx_extracts_notes_and_skips_legacy_cache(monkeypatch, tmp_path):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-9", "firstName": "Paul"})
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    legacy_dir = tmp_path / "WorshipTools Library" / "acc-123"
+    legacy_dir.mkdir(parents=True)
+
+    pptx_bytes = _make_synthetic_pptx()
+    jpeg = _make_jpeg_bytes()
+    uploaded_paths = []
+    patched_payload = {}
+
+    def fake_upload(object_path, data_bytes, content_type="application/octet-stream", bucket=None):
+        uploaded_paths.append(object_path)
+        return {}
+
+    def fake_patch(url, headers=None, json=None):
+        patched_payload["json"] = json
+        return _make_resp(200, {"ok": True})
+
+    def fake_subproc(cmd, **kwargs):
+        if "pdftoppm" in str(cmd[0]):
+            prefix = cmd[-1]
+            with open(f"{prefix}-1.jpg", "wb") as f:
+                f.write(jpeg)
+            with open(f"{prefix}-2.jpg", "wb") as f:
+                f.write(jpeg)
+        else:
+            outdir = cmd[cmd.index("--outdir") + 1]
+            with open(os.path.join(outdir, "input.pdf"), "wb") as f:
+                f.write(b"%PDF")
+        return SimpleNamespace(returncode=0)
+
+    def fake_which(name):
+        if name in ("soffice", "libreoffice"):
+            return "/usr/bin/soffice"
+        if name == "pdftoppm":
+            return "/usr/bin/pdftoppm"
+        return None
+
+    with patch("os.name", "posix"), \
+         patch("shutil.which", side_effect=fake_which), \
+         patch("subprocess.run", side_effect=fake_subproc), \
+         patch.object(api, "_check_storage_quota"), \
+         patch.object(api, "_upload_to_firebase_storage", side_effect=fake_upload), \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch):
+        api.upload_media_presentation("Deck.pptx", pptx_bytes, media_id="pres-pptx-1")
+
+    assert "accounts/acc-123/slides/pres-pptx-1/Deck.pptx" in uploaded_paths
+    assert len(uploaded_paths) == 5  # 1 pptx + 2 jpg + 2 thumbnails
+    assert list(legacy_dir.iterdir()) == []  # No legacy cache write
+
+    data_fields = patched_payload["json"]["fields"]["data"]["mapValue"]["fields"]
+    ext_fields = data_fields["external"]["mapValue"]["fields"]
+    assert ext_fields["source"]["stringValue"] == "powerpoint"
+    assert ext_fields["fileURL"]["stringValue"] == "presenter://accounts/acc-123/slides/pres-pptx-1/Deck.pptx"
+
+    slides_vals = data_fields["slides"]["arrayValue"]["values"]
+    assert slides_vals[0]["mapValue"]["fields"]["slide_notes"]["stringValue"] == "First note"
+    assert slides_vals[1]["mapValue"]["fields"]["slide_notes"]["stringValue"] == "Line A\nLine B"
+
+
+# ---------------------------------------------------------------------------
+# 2. SetlistSyncDomain tests
+# ---------------------------------------------------------------------------
+
+def test_parse_wt_cues_reads_song_meta_by_cue_id_with_fallback():
+    ct_mock = MagicMock()
+    ct_mock.request.return_value = {"arrangements": [{"id": 77}]}
+    domain = SetlistSyncDomain(ct_mock, MagicMock(), MagicMock(), {})
+
+    cues = [
+        {
+            "mapValue": {
+                "fields": {
+                    "cue_id": {"stringValue": "cue-1"},
+                    "displayName": {"stringValue": "Song A"},
+                    "cue_type": {"stringValue": ""},
+                    "cue_foreground": {"mapValue": {"fields": {"type": {"stringValue": "text"}, "text": {"stringValue": "wt-song-1"}}}},
+                }
+            }
+        },
+        {
+            "mapValue": {
+                "fields": {
+                    "cue_id": {"stringValue": "cue-2"},
+                    "displayName": {"stringValue": "Song B"},
+                    "cue_type": {"stringValue": ""},
+                    "cue_foreground": {"mapValue": {"fields": {"type": {"stringValue": "text"}, "text": {"stringValue": "wt-song-2"}}}},
+                }
+            }
+        },
+    ]
+    song_meta = {
+        "cue-1": {"mapValue": {"fields": {"key": {"stringValue": "Eb"}, "notes": {"stringValue": "capo 3"}}}},
+        "wt-song-1": {"mapValue": {"fields": {"key": {"stringValue": "WRONG"}}}},
+        "wt-song-2": {"mapValue": {"fields": {"key": {"stringValue": "G"}, "notes": {"stringValue": "legacy"}}}},
+    }
+
+    items = domain._parse_wt_cues_to_ct_items(cues, song_meta, {"wt-song-1": "10", "wt-song-2": "20"})
+    assert items[0]["note"] == "Tonart: Eb"
+    assert items[1]["note"] == "Tonart: G"
+
+
+def test_push_ct_agenda_to_wt_stamps_metadata_and_retries_401(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-5", "firstName": "Sarah"})
+    domain = SetlistSyncDomain(MagicMock(), api, MagicMock(), {})
+
+    existing_doc = {"fields": {"data": {"mapValue": {"fields": {"cues": {"arrayValue": {"values": []}}}}}}}
+    ct_items = [
+        {"title": "Amazing Grace", "type": "song", "songId": 12},
+        {"title": "Predigt", "type": "text"},
+    ]
+
+    patch_calls = []
+
+    def fake_patch(url, headers=None, json=None):
+        patch_calls.append((headers["Authorization"], json))
+        if len(patch_calls) == 1:
+            return _make_resp(401)
+        return _make_resp(200, json)
+
+    with patch.object(api, "get_firebase_id_token", side_effect=["expired", "fresh"]), \
+         patch("sync.domains.setlist.requests.patch", side_effect=fake_patch):
+        domain._push_ct_agenda_to_wt("srv-1", ct_items, existing_doc, {"12": "wt-song-12"})
+
+    assert len(patch_calls) == 2
+    assert patch_calls[0][0] == "Bearer expired"
+    assert patch_calls[1][0] == "Bearer fresh"
+    sent = patch_calls[1][1]
+    assert sent["fields"]["user"]["mapValue"]["fields"]["name"]["stringValue"] == "Sarah"
+    assert sent["fields"]["client"]["mapValue"]["fields"]["name"]["stringValue"] == "Presenter 2026.1.15"
+    cues = sent["fields"]["data"]["mapValue"]["fields"]["cues"]["arrayValue"]["values"]
+    song_fields = cues[0]["mapValue"]["fields"]
+    assert song_fields["cue_name"]["stringValue"] == "Amazing Grace"
+    assert "order" in song_fields["cue_foreground"]["mapValue"]["fields"]
+    text_fields = cues[1]["mapValue"]["fields"]
+    assert text_fields["cue_name"]["stringValue"] == "Predigt"
+
+
+# ---------------------------------------------------------------------------
+# 3. PresenterLiveMonitor & Flask route tests
+# ---------------------------------------------------------------------------
+
+def test_chunk_assembler_multi_and_unchunked():
+    asm = ChunkAssembler()
+    assert asm.feed("ch", "client-event", {"plain": 1}) == {"plain": 1}
+
+    raw = json.dumps({"hello": "world"})
+    assert asm.feed("ch", "client-event", {"id": "c1", "i": 1, "total": 2, "chunk": raw[8:]}) is None
+    assert asm.feed("ch", "client-event", {"id": "c1", "i": 0, "total": 2, "chunk": raw[:8]}) == {"hello": "world"}
+
+
+@pytest.mark.parametrize(
+    "fg_type,bg_type,expected_type",
+    [
+        ("text", "media", "song"),
+        ("slides", "", "presentation"),
+        ("presentation", "", "presentation"),
+        ("bible", "media", "bible"),
+        ("", "media", "media"),
+        ("", "web", "web"),
+        ("", "webVid", "web_video"),
+        ("", "liveVid", "live_video"),
+        ("", "sslvid", "lyric_video"),
+        ("", "", "blank"),
+    ],
+)
+def test_classify_client_event_all_types(fg_type, bg_type, expected_type):
+    cue_id = "11111111-2222-3333-4444-555555555555"
+    slide_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    slide_ref = f"{cue_id}-{slide_id}-slide-2"
+
+    ev = {
+        "presenterVersion": "2026.1.15",
+        "cuelist": {"id": "svc-1", "name": "Sunday"},
+        "current_cue": {
+            "id": cue_id,
+            "name": "Test Item",
+            "foreground": {"type": fg_type, "text": "song-1" if fg_type == "text" else "", "presentation": "pres-1" if fg_type in ("slides", "presentation") else ""},
+            "background": {"type": bg_type, "media": "med-1" if bg_type == "media" else "", "data": {"url": "https://example.org"} if bg_type == "web" else {}},
+        },
+        "current_slide": {"id": slide_ref},
+    }
+    slides_ev = {
+        "cue": cue_id,
+        "slides": [
+            {"id": f"{cue_id}-first-slide-1", "title": "Intro", "content": "A"},
+            {"id": slide_ref, "title": "Verse 1", "content": "Amazing grace", "notes": "[G]Amazing", "songKey": "G"},
+        ],
+    }
+
+    parsed = parse_slide_identifier(slide_ref, cue_id=cue_id)
+    assert parsed == {"id": slide_ref, "slide_id": slide_id, "number": 2}
+
+    res = classify_client_event(ev, slides_event=slides_ev, presentation_source="pdf" if fg_type == "slides" else None)
+    assert res["is_live"] is True
+    assert res["slide_type"] == expected_type
+    assert res["current_slide"]["number"] == 2
+    assert res["current_slide"]["total"] == 2
+    assert res["current_slide"]["title"] == "Verse 1"
+    assert res["current_slide"]["song_key"] == "G"
+
+
+def test_classify_client_event_cleared_screen():
+    res = classify_client_event({"current_cue": {"id": "c1", "name": "Song", "foreground": {"type": "text"}, "background": {"type": ""}}})
+    assert res["is_live"] is False
+    assert res["slide_type"] == "song"
+    assert res["current_slide"] is None
+
+
+def test_monitor_presence_discovery_activation_and_removal(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    auth_calls = []
+
+    def fake_post(endpoint, json=None, **kwargs):
+        auth_calls.append((endpoint, json))
+        return {"auth": f"key:sig-{json['channel_name']}"}
+
+    api.post = MagicMock(side_effect=fake_post)
+    mon = PresenterLiveMonitor(api)
+
+    sent_frames = []
+    mon._ws = SimpleNamespace(send=lambda raw: sent_frames.append(json.loads(raw)), close=lambda: None)
+
+    # 1. Connection established
+    mon._handle_message(json.dumps({"event": "pusher:connection_established", "data": json.dumps({"socket_id": "99.1"})}))
+    assert any(f["event"] == "pusher:subscribe" and f["data"]["channel"] == "presence-acc-123" for f in sent_frames)
+
+    # Verify auth payload safety rules
+    _, acc_auth = auth_calls[0]
+    assert acc_auth["client"] == "wePresenterRemote"
+    assert acc_auth["discoverable"] == "false"
+    assert "event" in acc_auth["events"].split(",")
+
+    # 2. Presence lists self, non-presenter client, and one desktop Presenter
+    mon._handle_message(
+        json.dumps(
+            {
+                "event": "pusher_internal:subscription_succeeded",
+                "channel": "presence-acc-123",
+                "data": json.dumps(
+                    {
+                        "presence": {
+                            "hash": {
+                                mon.listener_machine_id: {"client": "wePresenterRemote", "discoverable": "false"},
+                                "other-charts": {"client": "weMusicStand", "discoverable": "false"},
+                                "pc-foh": {"client": "weDesktop", "discoverable": "true", "machineName": "FOH-PC"},
+                            }
+                        }
+                    }
+                ),
+            }
+        )
+    )
+    subs = [f["data"]["channel"] for f in sent_frames if f["event"] == "pusher:subscribe"]
+    assert "presence-acc-123.pc-foh" in subs
+    assert "private-acc-123.pc-foh" in subs
+    assert "private-acc-123.other-charts" not in subs
+
+    # 3. Both machine channels subscribed -> triggers client-command activate
+    mon._handle_message(json.dumps({"event": "pusher_internal:subscription_succeeded", "channel": "presence-acc-123.pc-foh", "data": "{}"}))
+    assert not any(f["event"] == "client-command" for f in sent_frames)
+    mon._handle_message(json.dumps({"event": "pusher_internal:subscription_succeeded", "channel": "private-acc-123.pc-foh", "data": "{}"}))
+    assert any(
+        f["event"] == "client-command"
+        and f["channel"] == "private-acc-123.pc-foh"
+        and f["data"] == {"action": "activate"}
+        for f in sent_frames
+    )
+
+    # 4. Chunked client-event arrives
+    ev_str = json.dumps(
+        {
+            "presenterVersion": "2026.1.15",
+            "current_cue": {"id": "cue-1", "name": "Welcome", "foreground": {"type": "slides", "presentation": "pres-1"}, "background": {"type": ""}},
+            "current_slide": {"id": "cue-1-s1-slide-1"},
+        }
+    )
+    with patch.object(api, "get_firestore_document", return_value={"fields": {"data": {"mapValue": {"fields": {"external": {"mapValue": {"fields": {"source": {"stringValue": "pdf"}}}}}}}}}):
+        mon._handle_message(json.dumps({"event": "client-event", "channel": "private-acc-123.pc-foh", "data": json.dumps({"id": "e1", "i": 0, "total": 2, "chunk": ev_str[:40]})}))
+        mon._handle_message(json.dumps({"event": "client-event", "channel": "private-acc-123.pc-foh", "data": json.dumps({"id": "e1", "i": 1, "total": 2, "chunk": ev_str[40:]})}))
+        state = mon.get_state(include_raw=True)
+
+    assert state["presenter_online"] is True
+    assert state["is_live"] is True
+    assert state["slide_type"] == "presentation"
+    assert state["presentation_source"] == "pdf"
+    assert state["raw"]["client_event"]["presenterVersion"] == "2026.1.15"
+
+    # 5. Presenter disconnects -> marked offline
+    mon._handle_message(json.dumps({"event": "pusher_internal:member_removed", "channel": "presence-acc-123", "data": json.dumps({"user_id": "pc-foh"})}))
+    offline_state = mon.get_state()
+    assert offline_state["presenter_online"] is False
+    assert offline_state["slide_type"] == "offline"
+
+
+def test_flask_live_state_endpoint_auth_and_payload(monkeypatch):
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-token")
+    monkeypatch.setenv("WORSHIPTOOLS_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("SYNC_API_KEY", "secret-key")
+    monkeypatch.setenv("CT_URL", "https://example.church.tools")
+    monkeypatch.setenv("CT_TOKEN", "ct-test")
+
+    if "main" in sys.modules:
+        main_mod = importlib.reload(sys.modules["main"])
+    else:
+        main_mod = importlib.import_module("main")
+
+    client = main_mod.app.test_client()
+
+    # Unauthorized without key
+    r_unauth = client.get("/api/live/state")
+    assert r_unauth.status_code == 401
+
+    fake_state = {
+        "connected": True,
+        "pusher_state": "connected",
+        "presenter_online": True,
+        "is_live": True,
+        "slide_type": "song",
+    }
+    with patch.object(main_mod.live_monitor, "ensure_started") as mock_start, \
+         patch.object(main_mod.live_monitor, "wait_until_connected", return_value=True), \
+         patch.object(main_mod.live_monitor, "get_state", side_effect=[{"connected": True}, fake_state]):
+        r_ok = client.get("/api/live/state", headers={"Authorization": "Bearer secret-key"})
+
+    assert r_ok.status_code == 200
+    body = r_ok.get_json()
+    assert body["success"] is True
+    assert body["slide_type"] == "song"
+    mock_start.assert_called_once()

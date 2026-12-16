@@ -49,6 +49,7 @@ class SetlistSyncDomain:
         agenda_items = []
         for cue in cues:
             f = cue.get("mapValue", {}).get("fields", {})
+            cue_id = f.get("cue_id", {}).get("stringValue") or ""
             title = f.get("displayName", {}).get("stringValue") or ""
             cue_type = f.get("cue_type", {}).get("stringValue", "")
             fg = f.get("cue_foreground", {}).get("mapValue", {}).get("fields", {})
@@ -64,8 +65,13 @@ class SetlistSyncDomain:
 
             key = ""
             notes = ""
-            if wt_song_id and wt_song_id in song_meta:
-                meta_item = song_meta[wt_song_id].get("mapValue", {}).get("fields", {})
+            meta_entry = None
+            if cue_id and cue_id in song_meta:
+                meta_entry = song_meta[cue_id]
+            elif wt_song_id and wt_song_id in song_meta:
+                meta_entry = song_meta[wt_song_id]
+            if meta_entry:
+                meta_item = meta_entry.get("mapValue", {}).get("fields", {})
                 key = meta_item.get("key", {}).get("stringValue", "")
                 notes = meta_item.get("notes", {}).get("stringValue", "")
 
@@ -171,13 +177,15 @@ class SetlistSyncDomain:
                     "mapValue": {
                         "fields": {
                             "cue_id": {"stringValue": cue_id},
+                            "cue_name": {"stringValue": title},
                             "displayName": {"stringValue": title},
                             "cue_type": {"stringValue": ""},
                             "cue_foreground": {
                                 "mapValue": {
                                     "fields": {
                                         "type": {"stringValue": "text"},
-                                        "text": {"stringValue": wt_song_id}
+                                        "text": {"stringValue": wt_song_id},
+                                        "order": {"arrayValue": {}}
                                     }
                                 }
                             },
@@ -199,6 +207,7 @@ class SetlistSyncDomain:
                     "mapValue": {
                         "fields": {
                             "cue_id": {"stringValue": cue_id},
+                            "cue_name": {"stringValue": title},
                             "displayName": {"stringValue": title},
                             "cue_type": {"stringValue": ""},
                             "cue_foreground": {"mapValue": {"fields": {"type": {"stringValue": ""}}}},
@@ -218,12 +227,19 @@ class SetlistSyncDomain:
 
         existing_data["cues"] = {"arrayValue": {"values": new_cues_values}}
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
-        existing_doc["fields"]["mod"] = {"timestampValue": now_ts}
+        existing_fields = existing_doc.setdefault("fields", {})
+        existing_fields["mod"] = {"timestampValue": now_ts}
+        meta = self.wt.get_write_metadata()
+        existing_fields["user"] = self.wt._to_firestore_value(meta["user"])
+        existing_fields["client"] = self.wt._to_firestore_value(meta["client"])
 
         # Patch to Firestore
         fb_token = self.wt.get_firebase_id_token()
         url = f"https://firestore.googleapis.com/v1/projects/worship-extreme-datastore/databases/(default)/documents/accounts/{self.wt.account_id}/cuelists/{wt_service_id}"
         resp = requests.patch(url, headers={"Authorization": f"Bearer {fb_token}", "Content-Type": "application/json"}, json=existing_doc)
+        if resp.status_code == 401:
+            fb_token = self.wt.get_firebase_id_token(force_refresh=True)
+            resp = requests.patch(url, headers={"Authorization": f"Bearer {fb_token}", "Content-Type": "application/json"}, json=existing_doc)
         resp.raise_for_status()
         return resp.json()
 

@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 
 from ct_client import ChurchToolsClient
+from pusher_live import PresenterLiveMonitor
 from sync.domains.services import ServicesSyncDomain
 from sync.domains.setlist import SetlistSyncDomain
 from sync.domains.songs import SongsSyncDomain
@@ -62,6 +63,10 @@ wt_api = Worshiptools_API(
     os.environ.get("WORSHIPTOOLS_EMAIL") or os.environ.get("WT_EMAIL", ""),
     os.environ.get("WORSHIPTOOLS_PASSWORD") or os.environ.get("WT_PASSWORD", ""),
     os.environ.get("WORSHIPTOOLS_ACCOUNT_ID") or os.environ.get("WT_ACCOUNT_ID", ""),
+)
+live_monitor = PresenterLiveMonitor(
+    wt_api,
+    target_machine_id=os.environ.get("WORSHIPTOOLS_TARGET_MACHINE_ID") or None,
 )
 
 sync_lock = threading.Lock()
@@ -541,6 +546,34 @@ def delete_state_link():
     count = state.delete_link_permanently(domain=domain, ct_id=ct_id, wt_id=wt_id)
     return jsonify({"success": True, "deleted_count": count})
 
+@app.route("/api/live/state", methods=["GET"])
+def get_live_state():
+    """
+    Returns the current live cue/slide state from WorshipTools Presenter via Pusher.
+    Query params:
+      ?machine_id=<id>: Select a specific Presenter desktop machine.
+      ?refresh=1: Send client-command 'activate' and wait briefly for fresh state.
+      ?include_raw=1: Include raw client_event, slides, and cuelist payloads.
+    """
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+
+    machine_id = request.args.get("machine_id") or None
+    include_raw = request.args.get("include_raw") == "1"
+    refresh = request.args.get("refresh") == "1"
+
+    was_connected = live_monitor.get_state().get("connected", False)
+    live_monitor.ensure_started()
+    if not was_connected:
+        live_monitor.wait_until_connected(timeout=2.0)
+
+    state_data = live_monitor.get_state(
+        machine_id=machine_id,
+        include_raw=include_raw,
+        refresh=refresh,
+    )
+    return jsonify({"success": True, **state_data})
+
 def _background_loop():
     while True:
         try:
@@ -558,6 +591,8 @@ if __name__ == "__main__":
     )
     # Start background sync thread only when running directly
     threading.Thread(target=_background_loop, daemon=True).start()
+    if os.environ.get("ENABLE_LIVE_MONITOR", "1") != "0":
+        live_monitor.ensure_started()
 
     port = int(os.environ.get("PORT", 5000))
 

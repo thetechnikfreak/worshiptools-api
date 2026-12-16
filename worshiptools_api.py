@@ -1,10 +1,20 @@
+import base64
+import json
+import logging
 import os
 import re
+import time
+import urllib.parse
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from typing import Dict, Any, Optional, List
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 import requests
+
+UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class Worshiptools_API:
@@ -21,6 +31,10 @@ class Worshiptools_API:
         )
         self.refresh_token = None
         self.firebase_token = None
+        self._firebase_config = None
+        self.storage_bucket = "we-data"
+        self._user_info = None
+        self.firebase_uid = None
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36',
@@ -181,15 +195,80 @@ class Worshiptools_API:
     def delete(self, endpoint):
         return self._request("DELETE", endpoint)
 
+    @staticmethod
+    def _is_jwt_expired(token: Optional[str], leeway_seconds: int = 60) -> bool:
+        """Return True if a JWT has an `exp` claim within `leeway_seconds` of now."""
+        if not token or not isinstance(token, str):
+            return False
+        parts = token.split(".")
+        if len(parts) != 3:
+            return False
+        try:
+            payload_b64 = parts[1]
+            payload_b64 += "=" * (-len(payload_b64) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+            exp = payload.get("exp")
+            if not isinstance(exp, (int, float)):
+                return False
+            return time.time() >= float(exp) - leeway_seconds
+        except Exception:
+            return False
+
+    def get_firebase_config(self, force_refresh: bool = False) -> Dict[str, Any]:
+        """Fetch and cache WorshipTools Firebase config from GET /v1/config/firebase."""
+        if self._firebase_config is not None and not force_refresh:
+            return self._firebase_config
+        cfg = self._request_root("GET", "config/firebase")
+        if isinstance(cfg, dict):
+            self._firebase_config = cfg
+            self.storage_bucket = cfg.get("storageBucket") or "we-data"
+        else:
+            self._firebase_config = {}
+        return self._firebase_config
+
+    def get_storage_bucket(self) -> str:
+        """Return the account's Firebase Storage bucket (default: we-data)."""
+        return self.get_firebase_config().get("storageBucket") or "we-data"
+
+    def get_user_info(self, force_refresh: bool = False) -> Dict[str, Any]:
+        """Fetch and cache current WorshipTools user profile from GET /v1/user."""
+        if self._user_info is not None and not force_refresh:
+            return self._user_info
+        try:
+            info = self._request_root("GET", "user")
+            if isinstance(info, dict):
+                self._user_info = info
+                if info.get("id"):
+                    self.firebase_uid = info.get("id")
+                return self._user_info
+        except Exception as e:
+            logger.warning("Could not fetch WorshipTools user info: %s", e)
+        self._user_info = {}
+        return self._user_info
+
+    def get_write_metadata(self, client_name: Optional[str] = None) -> Dict[str, Dict[str, str]]:
+        """Build dynamic Presenter-compatible `client` and `user` metadata for Firestore writes."""
+        user_info = self.get_user_info()
+        user_id = user_info.get("id") or self.firebase_uid or ""
+        user_name = user_info.get("firstName") or os.environ.get("WORSHIPTOOLS_USER_NAME") or "API"
+        client_id = os.environ.get("WORSHIPTOOLS_CLIENT_ID") or str(
+            uuid.uuid5(uuid.NAMESPACE_DNS, f"worshiptools-api.{self.account_id}")
+        )
+        resolved_client_name = client_name or os.environ.get("WORSHIPTOOLS_CLIENT_NAME") or "Presenter 2026.1.15"
+        return {
+            "client": {"id": client_id, "name": resolved_client_name},
+            "user": {"id": user_id, "name": user_name},
+        }
+
     def get_firebase_id_token(self, force_refresh=False):
         """
         1. Fetch custom Firebase token from WorshipTools (/v1/firebase/token)
         2. Exchange it at Google Identity Toolkit for a Firestore Bearer idToken
         """
-        if self.firebase_token and not force_refresh:
+        if self.firebase_token and not force_refresh and not self._is_jwt_expired(self.firebase_token):
             return self.firebase_token
 
-        fb_config = self._request_root("GET", "config/firebase")
+        fb_config = self.get_firebase_config()
         api_key = (
             fb_config.get("apiKey")
             if isinstance(fb_config, dict) and fb_config.get("apiKey")
@@ -210,6 +289,250 @@ class Worshiptools_API:
         resp.raise_for_status()
         self.firebase_token = resp.json()["idToken"]
         return self.firebase_token
+
+    def get_account_info(self) -> Optional[Dict[str, Any]]:
+        """Read top-level Firestore `accountInfo/{account_id}` document (storage usage stats)."""
+        try:
+            fb_token = self.get_firebase_id_token()
+            url = f"{self.firestore_base_url}/accountInfo/{self.account_id}"
+            resp = requests.get(url, headers={"Authorization": f"Bearer {fb_token}"})
+            if resp.status_code == 401:
+                fb_token = self.get_firebase_id_token(force_refresh=True)
+                resp = requests.get(url, headers={"Authorization": f"Bearer {fb_token}"})
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            doc = resp.json()
+            fields = doc.get("fields", {}) if isinstance(doc, dict) else {}
+            return {k: self._from_firestore_value(v) for k, v in fields.items()}
+        except Exception as e:
+            logger.warning("Could not fetch accountInfo for quota check: %s", e)
+            return None
+
+    def get_storage_stats(self) -> Dict[str, Optional[int]]:
+        """Return {'used_bytes': int|None, 'quota_bytes': int|None} for the account."""
+        used_bytes: Optional[int] = None
+        quota_bytes: Optional[int] = None
+
+        account_info = self.get_account_info()
+        if isinstance(account_info, dict):
+            raw_used = ((account_info.get("storage") or {}).get("total") or {}).get("bytes")
+            if isinstance(raw_used, (int, float)):
+                used_bytes = int(raw_used)
+
+        try:
+            account = self._request_root("GET", f"account/{self.account_id}")
+            raw_quota = account.get("quota") if isinstance(account, dict) else None
+            if isinstance(raw_quota, (int, float)):
+                quota_bytes = int(raw_quota)
+        except Exception as e:
+            logger.warning("Could not fetch account quota: %s", e)
+
+        return {"used_bytes": used_bytes, "quota_bytes": quota_bytes}
+
+    def _check_storage_quota(self, incoming_bytes: int) -> None:
+        """Raise ValueError if upload would exceed known WorshipTools cloud storage quota."""
+        stats = self.get_storage_stats()
+        used = stats.get("used_bytes")
+        quota = stats.get("quota_bytes")
+        if isinstance(used, int) and isinstance(quota, int) and used >= 0 and quota > 0:
+            if used + incoming_bytes > quota:
+                raise ValueError(
+                    f"WorshipTools cloud storage quota exceeded ({used + incoming_bytes} > {quota} bytes)"
+                )
+
+    def _upload_to_firebase_storage(
+        self,
+        object_path: str,
+        data_bytes: bytes,
+        content_type: str = "application/octet-stream",
+        bucket: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Upload bytes to Firebase Storage using Google's resumable upload protocol
+        in 8 MiB chunks (matching Presenter 2026.1.15's VFS worker).
+        """
+        bucket_name = bucket or self.get_storage_bucket()
+        encoded_name = "/".join(
+            urllib.parse.quote(seg, safe="")
+            for seg in object_path.strip("/").split("/")
+        )
+        start_url = f"https://firebasestorage.googleapis.com/v0/b/{bucket_name}/o?name={encoded_name}"
+
+        fb_token = self.get_firebase_id_token()
+        total_size = len(data_bytes)
+        start_headers = {
+            "Authorization": f"Firebase {fb_token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(total_size),
+            "X-Goog-Upload-Header-Content-Type": content_type,
+        }
+        start_resp = requests.post(start_url, headers=start_headers, data="{}")
+        if start_resp.status_code == 401:
+            fb_token = self.get_firebase_id_token(force_refresh=True)
+            start_headers["Authorization"] = f"Firebase {fb_token}"
+            start_resp = requests.post(start_url, headers=start_headers, data="{}")
+        start_resp.raise_for_status()
+
+        upload_url = None
+        for hk, hv in start_resp.headers.items():
+            if hk.lower() == "x-goog-upload-url":
+                upload_url = hv
+                break
+        if not upload_url:
+            raise RuntimeError("Upload session did not return X-Goog-Upload-URL")
+
+        auth_header = f"Firebase {fb_token}"
+        finalized = False
+        final_resp = None
+        try:
+            if total_size == 0:
+                chunk_resp = requests.post(
+                    upload_url,
+                    headers={
+                        "Authorization": auth_header,
+                        "Content-Type": content_type,
+                        "X-Goog-Upload-Command": "upload, finalize",
+                        "X-Goog-Upload-Offset": "0",
+                    },
+                    data=b"",
+                )
+                chunk_resp.raise_for_status()
+                finalized = True
+                final_resp = chunk_resp
+            else:
+                offset = 0
+                while offset < total_size:
+                    chunk = data_bytes[offset:offset + UPLOAD_CHUNK_SIZE]
+                    is_final = (offset + len(chunk)) >= total_size
+                    chunk_resp = requests.post(
+                        upload_url,
+                        headers={
+                            "Authorization": auth_header,
+                            "Content-Type": content_type,
+                            "X-Goog-Upload-Command": "upload, finalize" if is_final else "upload",
+                            "X-Goog-Upload-Offset": str(offset),
+                        },
+                        data=chunk,
+                    )
+                    chunk_resp.raise_for_status()
+                    offset += len(chunk)
+                    if is_final:
+                        finalized = True
+                        final_resp = chunk_resp
+        except Exception:
+            if not finalized:
+                try:
+                    requests.post(
+                        upload_url,
+                        headers={
+                            "Authorization": auth_header,
+                            "X-Goog-Upload-Command": "cancel",
+                        },
+                    )
+                except Exception:
+                    pass
+            raise
+
+        if final_resp is not None and final_resp.content:
+            try:
+                return final_resp.json()
+            except ValueError:
+                return {}
+        return {}
+
+    @staticmethod
+    def _extract_pptx_slide_notes(pptx_bytes: bytes) -> List[str]:
+        """
+        Extract speaker notes for visible slides in presentation order from a .pptx ZIP.
+        Skips hidden slides (`show="0"`) and placeholder shapes of type `sldNum` / `sldImg`.
+        """
+        import io
+        import posixpath
+
+        ns = {
+            "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+            "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+            "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+        }
+        r_id_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+        def _normalize_target(base_dir: str, target: str) -> str:
+            if target.startswith("/"):
+                return target.lstrip("/")
+            return posixpath.normpath(posixpath.join(base_dir, target))
+
+        try:
+            with zipfile.ZipFile(io.BytesIO(pptx_bytes), "r") as z:
+                names = set(z.namelist())
+                slide_paths: List[str] = []
+
+                if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
+                    rels_root = ET.fromstring(z.read("ppt/_rels/presentation.xml.rels"))
+                    rid_to_target: Dict[str, str] = {}
+                    for rel_el in rels_root.findall("rel:Relationship", ns):
+                        rid = rel_el.attrib.get("Id")
+                        target = rel_el.attrib.get("Target")
+                        if rid and target:
+                            rid_to_target[rid] = _normalize_target("ppt", target)
+
+                    pres_root = ET.fromstring(z.read("ppt/presentation.xml"))
+                    for sld_id in pres_root.findall("p:sldIdLst/p:sldId", ns):
+                        rid = sld_id.attrib.get(r_id_attr)
+                        if rid and rid in rid_to_target and rid_to_target[rid] in names:
+                            slide_paths.append(rid_to_target[rid])
+
+                if not slide_paths:
+                    slide_paths = sorted(
+                        (n for n in names if re.match(r"^ppt/slides/slide\d+\.xml$", n)),
+                        key=lambda p: int("".join(c for c in posixpath.basename(p) if c.isdigit()) or "0"),
+                    )
+
+                notes_list: List[str] = []
+                for slide_path in slide_paths:
+                    slide_root = ET.fromstring(z.read(slide_path))
+                    if slide_root.attrib.get("show") == "0":
+                        continue
+
+                    slide_file = posixpath.basename(slide_path)
+                    slide_dir = posixpath.dirname(slide_path)
+                    rels_path = posixpath.join(slide_dir, "_rels", f"{slide_file}.rels")
+                    note_text = ""
+
+                    if rels_path in names:
+                        srels_root = ET.fromstring(z.read(rels_path))
+                        notes_path = None
+                        for rel_el in srels_root.findall("rel:Relationship", ns):
+                            rel_type = rel_el.attrib.get("Type", "")
+                            target = rel_el.attrib.get("Target", "")
+                            if rel_type.endswith("/notesSlide") and target:
+                                candidate = _normalize_target(slide_dir, target)
+                                if candidate in names:
+                                    notes_path = candidate
+                                    break
+
+                        if notes_path:
+                            notes_root = ET.fromstring(z.read(notes_path))
+                            paragraphs: List[str] = []
+                            for sp in notes_root.findall(".//p:sp", ns):
+                                ph = sp.find("p:nvSpPr/p:nvPr/p:ph", ns)
+                                if ph is not None and ph.attrib.get("type") in ("sldNum", "sldImg"):
+                                    continue
+                                for p_el in sp.findall(".//a:p", ns):
+                                    text_runs = [t.text for t in p_el.findall(".//a:t", ns) if t.text]
+                                    line = "".join(text_runs).strip()
+                                    if line:
+                                        paragraphs.append(line)
+                            note_text = "\n".join(paragraphs)
+
+                    notes_list.append(note_text)
+                return notes_list
+        except Exception as e:
+            logger.debug("Could not extract PPTX speaker notes: %s", e)
+            return []
 
     def _build_firestore_url(self, collection_path):
         path = collection_path.strip("/")
@@ -303,10 +626,13 @@ class Worshiptools_API:
         doc = resp.json()
         fields = doc.setdefault("fields", {})
 
-        # 2. Update mod timestamp
+        # 2. Update mod timestamp and dynamic write metadata
         now = datetime.now(timezone.utc)
         now_ts = now.strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
         fields["mod"] = {"timestampValue": now_ts}
+        meta = self.get_write_metadata()
+        fields["user"] = self._to_firestore_value(meta["user"])
+        fields["client"] = self._to_firestore_value(meta["client"])
 
         # 3. Update top-level fields
         if name is not None:
@@ -369,47 +695,30 @@ class Worshiptools_API:
         im_thumb.save(thumb_buf, format="PNG")
         thumb_bytes = thumb_buf.getvalue()
 
-        fb_token = self.get_firebase_id_token()
-        headers = {"Authorization": f"Firebase {fb_token}"}
+        # Check storage quota before uploading
+        self._check_storage_quota(len(image_bytes) + len(thumb_bytes))
 
-        # 1. Full image to we-data
+        # Determine image MIME type from bytes/format
+        img_format = (im.format or "JPEG").upper()
+        img_mime = "image/png" if img_format == "PNG" else "image/jpeg"
+
+        # 1. Full image to Firebase Storage (resumable 8 MiB chunks)
         p1 = f"accounts/{self.account_id}/{cloud_key}"
-        url1 = f"https://firebasestorage.googleapis.com/v0/b/we-data/o?name={urllib.parse.quote(p1, safe='')}"
-        r1 = requests.post(url1, headers={**headers, "Content-Type": "image/jpeg"}, data=image_bytes)
-        if r1.status_code == 401:
-            fb_token = self.get_firebase_id_token(force_refresh=True)
-            headers = {"Authorization": f"Firebase {fb_token}"}
-            r1 = requests.post(url1, headers={**headers, "Content-Type": "image/jpeg"}, data=image_bytes)
-        r1.raise_for_status()
+        self._upload_to_firebase_storage(p1, image_bytes, content_type=img_mime)
 
-        # 2. Thumbnail to we-data
+        # 2. Thumbnail to Firebase Storage
         p2 = f"accounts/{self.account_id}/{thumb_key}"
-        url2 = f"https://firebasestorage.googleapis.com/v0/b/we-data/o?name={urllib.parse.quote(p2, safe='')}"
-        r2 = requests.post(url2, headers={**headers, "Content-Type": "image/png"}, data=thumb_bytes)
-        r2.raise_for_status()
+        self._upload_to_firebase_storage(p2, thumb_bytes, content_type="image/png")
 
         # 3. Register document in Firestore accounts/{account_id}/media
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
+        meta = self.get_write_metadata()
         fields = {
             "name": {"stringValue": name},
             "mod": {"timestampValue": now},
             "post": {"timestampValue": now},
-            "client": {
-                "mapValue": {
-                    "fields": {
-                        "id": {"stringValue": "1042a211-c45c-4ff3-a2e7-58a3f5fc8508"},
-                        "name": {"stringValue": "Presenter 2026.1.8"}
-                    }
-                }
-            },
-            "user": {
-                "mapValue": {
-                    "fields": {
-                        "id": {"stringValue": "8b157fb1-05e0-4110-81ba-5d0327b84a13"},
-                        "name": {"stringValue": "Paul"}
-                    }
-                }
-            },
+            "client": self._to_firestore_value(meta["client"]),
+            "user": self._to_firestore_value(meta["user"]),
             "data": {
                 "mapValue": {
                     "fields": {
@@ -425,8 +734,12 @@ class Worshiptools_API:
                 }
             }
         }
+        fb_token = self.get_firebase_id_token()
         fs_url = f"{self.firestore_base_url}/accounts/{self.account_id}/media?documentId={media_id}"
         fs_r = requests.post(fs_url, headers={"Authorization": f"Bearer {fb_token}", "Content-Type": "application/json"}, json={"fields": fields})
+        if fs_r.status_code == 401:
+            fb_token = self.get_firebase_id_token(force_refresh=True)
+            fs_r = requests.post(fs_url, headers={"Authorization": f"Bearer {fb_token}", "Content-Type": "application/json"}, json={"fields": fields})
         fs_r.raise_for_status()
 
         return {
@@ -570,38 +883,14 @@ class Worshiptools_API:
                 im.save(buf, format="JPEG", quality=85)
                 slide_images.append((buf.getvalue(), 1920, 1080))
 
-        fb_token = self.get_firebase_id_token()
-        headers = {"Authorization": f"Firebase {fb_token}"}
-        encoded_filename = urllib.parse.quote(name, safe="")
+        # Extract PowerPoint speaker notes (skipping hidden slides and sldNum/sldImg placeholders)
+        slide_notes_list = [] if is_pdf else self._extract_pptx_slide_notes(pptx_bytes)
 
-        # 3. Upload presentation file (.pptx or .pdf) to Firebase Storage
-        file_mime = "application/pdf" if is_pdf else "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-        pptx_storage_url = f"https://firebasestorage.googleapis.com/v0/b/we-data/o?name=accounts/{self.account_id}/slides/{presentation_id}/{encoded_filename}"
-        r_ppt = requests.post(
-            pptx_storage_url,
-            headers={**headers, "Content-Type": file_mime},
-            data=pptx_bytes
-        )
-        if r_ppt.status_code == 401:
-            fb_token = self.get_firebase_id_token(force_refresh=True)
-            headers = {"Authorization": f"Firebase {fb_token}"}
-            r_ppt = requests.post(
-                pptx_storage_url,
-                headers={**headers, "Content-Type": file_mime},
-                data=pptx_bytes
-            )
-        r_ppt.raise_for_status()
-
-        # 4. Upload each slide image and thumbnail
-        slide_values = []
-        max_w, max_h = 1920, 1080
-
+        # Precompute thumbnails & check cloud storage quota before uploading
+        prepared_slides = []
+        total_upload_bytes = 0 if is_pdf else len(pptx_bytes)
         for img_bytes, w, h in slide_images:
-            slide_id = str(uuid.uuid4())
-            max_w, max_h = w, h
-
-            # Thumbnail
-            ratio = h / w if w else 9/16
+            ratio = h / w if w else 9 / 16
             thumb_w = 600
             thumb_h = int(round(thumb_w * ratio))
             with Image.open(io.BytesIO(img_bytes)) as im:
@@ -609,23 +898,51 @@ class Worshiptools_API:
                 thumb_buf = io.BytesIO()
                 thumb_im.save(thumb_buf, format="JPEG", quality=85)
                 thumb_bytes = thumb_buf.getvalue()
+            prepared_slides.append((img_bytes, thumb_bytes, w, h))
+            total_upload_bytes += len(img_bytes) + len(thumb_bytes)
+
+        self._check_storage_quota(total_upload_bytes)
+
+        encoded_filename = urllib.parse.quote(name, safe="")
+
+        # 3. Upload source file ONLY for PowerPoint (Presenter 2026 does not upload raw PDFs or set fileURL for PDFs)
+        if not is_pdf:
+            file_mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            self._upload_to_firebase_storage(
+                f"accounts/{self.account_id}/slides/{presentation_id}/{name}",
+                pptx_bytes,
+                content_type=file_mime,
+            )
+
+        # 4. Upload each slide image and thumbnail
+        slide_values = []
+        max_w, max_h = 1920, 1080
+
+        for idx, (img_bytes, thumb_bytes, w, h) in enumerate(prepared_slides):
+            slide_id = str(uuid.uuid4())
+            max_w, max_h = w, h
 
             # Upload slide image
-            s_url = f"https://firebasestorage.googleapis.com/v0/b/we-data/o?name=accounts/{self.account_id}/slides/{presentation_id}/{slide_id}.jpg"
-            r_s = requests.post(s_url, headers={**headers, "Content-Type": "image/jpeg"}, data=img_bytes)
-            r_s.raise_for_status()
+            self._upload_to_firebase_storage(
+                f"accounts/{self.account_id}/slides/{presentation_id}/{slide_id}.jpg",
+                img_bytes,
+                content_type="image/jpeg",
+            )
 
             # Upload thumbnail
-            t_url = f"https://firebasestorage.googleapis.com/v0/b/we-data/o?name=accounts/{self.account_id}/slides/{presentation_id}/{slide_id}_thumbnail.jpg"
-            r_t = requests.post(t_url, headers={**headers, "Content-Type": "image/jpeg"}, data=thumb_bytes)
-            r_t.raise_for_status()
+            self._upload_to_firebase_storage(
+                f"accounts/{self.account_id}/slides/{presentation_id}/{slide_id}_thumbnail.jpg",
+                thumb_bytes,
+                content_type="image/jpeg",
+            )
 
+            slide_notes = slide_notes_list[idx] if idx < len(slide_notes_list) else ""
             layer_id = str(uuid.uuid4())
             slide_values.append({
                 "mapValue": {
                     "fields": {
                         "id": {"stringValue": slide_id},
-                        "slide_notes": {"stringValue": ""},
+                        "slide_notes": {"stringValue": slide_notes},
                         "blocks": {"arrayValue": {}},
                         "layers": {"arrayValue": {}},
                         "slide_layers": {
@@ -670,6 +987,18 @@ class Worshiptools_API:
             })
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
+        meta = self.get_write_metadata()
+
+        if is_pdf:
+            external_fields = {
+                "source": {"stringValue": "pdf"}
+            }
+        else:
+            external_fields = {
+                "id": {"stringValue": encoded_filename},
+                "source": {"stringValue": "powerpoint"},
+                "fileURL": {"stringValue": f"presenter://accounts/{self.account_id}/slides/{presentation_id}/{encoded_filename}"}
+            }
 
         # 5. Register in Firestore accounts/{account_id}/slides/{presentation_id}
         slides_doc_payload = {
@@ -678,33 +1007,15 @@ class Worshiptools_API:
                 "type": {"stringValue": "slides"},
                 "mod": {"timestampValue": now_iso},
                 "post": {"timestampValue": now_iso},
-                "client": {
-                    "mapValue": {
-                        "fields": {
-                            "name": {"stringValue": "Presenter 2026.1.9"},
-                            "id": {"stringValue": "1042a211-c45c-4ff3-a2e7-58a3f5fc8508"}
-                        }
-                    }
-                },
-                "user": {
-                    "mapValue": {
-                        "fields": {
-                            "name": {"stringValue": "Paul"},
-                            "id": {"stringValue": "8b157fb1-05e0-4110-81ba-5d0327b84a13"}
-                        }
-                    }
-                },
+                "client": self._to_firestore_value(meta["client"]),
+                "user": self._to_firestore_value(meta["user"]),
                 "data": {
                     "mapValue": {
                         "fields": {
                             "presentationSize": {"stringValue": f"{max_w}x{max_h}"},
                             "external": {
                                 "mapValue": {
-                                    "fields": {
-                                        "id": {"stringValue": encoded_filename},
-                                        "source": {"stringValue": "powerpoint"},
-                                        "fileURL": {"stringValue": f"presenter://accounts/{self.account_id}/slides/{presentation_id}/{encoded_filename}"}
-                                    }
+                                    "fields": external_fields
                                 }
                             },
                             "slides": {
@@ -717,24 +1028,21 @@ class Worshiptools_API:
                 }
             }
         }
+        fb_token = self.get_firebase_id_token()
         slides_fs_url = f"{self.firestore_base_url}/accounts/{self.account_id}/slides/{presentation_id}"
         fs_r = requests.patch(
             slides_fs_url,
             headers={"Authorization": f"Bearer {fb_token}", "Content-Type": "application/json"},
             json=slides_doc_payload
         )
+        if fs_r.status_code == 401:
+            fb_token = self.get_firebase_id_token(force_refresh=True)
+            fs_r = requests.patch(
+                slides_fs_url,
+                headers={"Authorization": f"Bearer {fb_token}", "Content-Type": "application/json"},
+                json=slides_doc_payload
+            )
         fs_r.raise_for_status()
-
-        # 6. Optional local cache sync
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            local_dir = os.path.join(appdata, "WorshipTools Library", self.account_id)
-            if os.path.exists(local_dir):
-                try:
-                    with open(os.path.join(local_dir, f"{presentation_id}.pptx"), "wb") as f:
-                        f.write(pptx_bytes)
-                except Exception:
-                    pass
 
         return {
             "id": presentation_id,
@@ -755,8 +1063,8 @@ class Worshiptools_API:
         import urllib.parse
         fb_token = self.get_firebase_id_token()
         
-        # Determine user ID (fallback to API person ID if not in self)
-        user_id = getattr(self, "firebase_uid", None) or "dc805f47-3134-4e6e-8c9e-2e65ab2bbc70"
+        # Determine user ID dynamically via /v1/user
+        user_id = self.get_user_info().get("id") or self.firebase_uid or "dc805f47-3134-4e6e-8c9e-2e65ab2bbc70"
         
         # Step 1: Upload to Firebase Storage we-upload bucket
         object_name = f"{user_id}/{filename}"
@@ -831,19 +1139,19 @@ class Worshiptools_API:
 
         if isinstance(times, str):
             times = [times]
-        time_entries = [{"time": self._normalize_time(t), "type": None} for t in times]
+        time_entries = [{"time": self._normalize_time(t), "type": ""} for t in times]
 
         fb_token = self.get_firebase_id_token()
 
-        user_id = getattr(self, "firebase_uid", None)
-        user_name = os.environ.get("WORSHIPTOOLS_USER_NAME", "API")
+        meta = self.get_write_metadata(client_name="Planning")
 
         fields = {
-            "client": self._to_firestore_value({"id": None, "name": "Planning"}),
+            "client": self._to_firestore_value({"id": meta["client"]["id"], "name": "Planning"}),
             "data": self._to_firestore_value({
                 "cuelist_created": int(now.timestamp()),
+                "cuelist_id": "",
                 "cuelist_options": {"date": ""},
-                "cuelist_status": 0,
+                "cuelist_status": 1,
                 "cuelist_tags": [],
                 "cuelist_title": "",
                 "cues": [],
@@ -857,7 +1165,7 @@ class Worshiptools_API:
                 "times": time_entries,
                 "type": service_type_id,
             }),
-            "user": self._to_firestore_value({"id": user_id, "name": user_name}),
+            "user": self._to_firestore_value(meta["user"]),
         }
 
         if extra_fields:

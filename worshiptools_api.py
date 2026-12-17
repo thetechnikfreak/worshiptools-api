@@ -1568,16 +1568,29 @@ class Worshiptools_API:
         def _is_main_group(cue: Dict[str, Any]) -> bool:
             return _is_group(cue) and "main" in _label(cue)
 
+        def _set_clean_cue_title(cue: Dict[str, Any], default_title: str) -> None:
+            existing = (cue.get("displayName") or cue.get("cue_name") or "").strip()
+            is_filename = (
+                not existing
+                or "_" in existing
+                or existing.lower().endswith(
+                    (".pdf", ".png", ".jpg", ".jpeg", ".pptx", ".webp", ".mp4", ".mov")
+                )
+            )
+            chosen = default_title if is_filename else existing
+            cue["cue_name"] = chosen
+            cue["displayName"] = chosen
+
         def _make_group(name: str) -> Dict[str, Any]:
             return self._make_group_cue(name)
 
-        def _make_werbung_cue(asset: Dict[str, str]) -> Dict[str, Any]:
+        def _make_werbung_cue(asset: Dict[str, str], display_name: str = "Werbung") -> Dict[str, Any]:
             return {
                 "apps": [],
                 "cue_id": str(uuid.uuid4()),
                 "cue_type": "",
-                "cue_name": "",
-                "displayName": asset["name"],
+                "cue_name": display_name,
+                "displayName": display_name,
                 "cue_foreground": {
                     "type": "slides",
                     "presentation": asset["id"],
@@ -1591,13 +1604,13 @@ class Worshiptools_API:
                 "cue_notes": "",
             }
 
-        def _make_media_cue(asset: Dict[str, str]) -> Dict[str, Any]:
+        def _make_media_cue(asset: Dict[str, str], display_name: str) -> Dict[str, Any]:
             return {
                 "apps": [],
                 "cue_id": str(uuid.uuid4()),
                 "cue_type": "",
-                "cue_name": "",
-                "displayName": asset["name"],
+                "cue_name": display_name,
+                "displayName": display_name,
                 "cue_foreground": {"type": ""},
                 "cue_background": _media_bg(asset["id"], loop=False),
                 "cue_options": {},
@@ -1675,7 +1688,7 @@ class Worshiptools_API:
                     continue
                 fg_type = (cue.get("cue_foreground") or {}).get("type", "")
                 if "werbung" in _label(cue) or (fg_type == "slides" and current_group_is_werbung):
-                    cue["displayName"] = w["name"]
+                    _set_clean_cue_title(cue, "Werbung")
                     fg = dict(cue.get("cue_foreground") or {})
                     fg_data = dict(fg.get("data") or {})
                     fg_data["autoAdvance"] = auto_adv_str
@@ -1715,7 +1728,7 @@ class Worshiptools_API:
                     continue
                 lbl = _label(cue)
                 if lbl.startswith("title") or lbl.startswith("titel"):
-                    cue["displayName"] = t["name"]
+                    _set_clean_cue_title(cue, "Titel")
                     cue["cue_background"] = _media_bg(t["id"], loop=False)
                     cue.pop("thumbnail", None)
                     title_updated += 1
@@ -1732,7 +1745,7 @@ class Worshiptools_API:
                         insert_idx = 1
                         while insert_idx < len(cues) and isinstance(cues[insert_idx], dict) and not _is_group(cues[insert_idx]):
                             insert_idx += 1
-                cues.insert(insert_idx, _make_media_cue(t))
+                cues.insert(insert_idx, _make_media_cue(t, "Titel"))
                 title_inserted += 1
 
         # 3. Predigt media cue
@@ -1745,7 +1758,7 @@ class Worshiptools_API:
                 if fg_type in ("text", "slides"):
                     continue
                 if "predigt" in _label(cue):
-                    cue["displayName"] = p["name"]
+                    _set_clean_cue_title(cue, "Predigt")
                     cue["cue_background"] = _media_bg(p["id"], loop=False)
                     cue.pop("thumbnail", None)
                     predigt_updated += 1
@@ -1757,7 +1770,7 @@ class Worshiptools_API:
                     if isinstance(cue, dict) and _is_werbung_group(cue):
                         insert_idx = idx
                         break
-                cues.insert(insert_idx, _make_media_cue(p))
+                cues.insert(insert_idx, _make_media_cue(p, "Predigt"))
                 predigt_inserted += 1
 
         # 4. Clear song background on all text song cues
@@ -1850,15 +1863,17 @@ class Worshiptools_API:
             item_id = str(item.get("id") or "").strip()
             item_type = str(item.get("type") or "").strip().lower()
             item_name = str(item.get("name") or "").strip()
+            item_display = str(item.get("display_name") or "").strip()
             if not item_id:
                 continue
             if item_type in ("presentation", "slides"):
+                cue_title = item_display or item_name or "Presentation"
                 new_cues.append({
                     "apps": [],
                     "cue_id": str(uuid.uuid4()),
                     "cue_type": "",
-                    "cue_name": "",
-                    "displayName": item_name or "Presentation",
+                    "cue_name": cue_title,
+                    "displayName": cue_title,
                     "cue_foreground": {
                         "type": "slides",
                         "presentation": item_id,
@@ -1872,12 +1887,13 @@ class Worshiptools_API:
                     "cue_notes": "",
                 })
             elif item_type == "media":
+                cue_title = item_display or item_name or "Media"
                 new_cues.append({
                     "apps": [],
                     "cue_id": str(uuid.uuid4()),
                     "cue_type": "",
-                    "cue_name": "",
-                    "displayName": item_name or "Media",
+                    "cue_name": cue_title,
+                    "displayName": cue_title,
                     "cue_foreground": {"type": ""},
                     "cue_background": {
                         "type": "media",

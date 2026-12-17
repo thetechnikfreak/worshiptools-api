@@ -1405,13 +1405,13 @@ def test_apply_canva_assets_to_cuelist_creates_main_and_two_werbung_on_song_only
     cues1 = api._from_firestore_value(captured1["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
     assert [(c.get("cue_type"), c["displayName"]) for c in cues1] == [
         ("g", "Werbung"),
-        (None, "Werbung_Test.pdf"),
+        ("", "Werbung_Test.pdf"),
         ("g", "Main"),
-        (None, "Title_Test"),
-        (None, "Song 1"),
-        (None, "Predigt_Test"),
+        ("", "Title_Test"),
+        ("", "Song 1"),
+        ("", "Predigt_Test"),
         ("g", "Werbung"),
-        (None, "Werbung_Test.pdf"),
+        ("", "Werbung_Test.pdf"),
     ]
     assert cues1[4]["cue_background"]["media"] == "c-id"
     assert cues1[1]["cue_foreground"]["data"] == {"autoAdvance": "8", "autoAdvanceComplete": "loop"}
@@ -1798,3 +1798,104 @@ def test_upload_urls_cuelist_modes_and_per_file_default_bg(monkeypatch):
         assert akw["auto_advance_loop"] is False
         assert len(akw["items"]) == 2
         bg_mock.assert_called_once_with("id-MyBg")
+
+
+def test_group_headers_and_cues_include_presenter_required_fields_and_repair_legacy(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    legacy_group = {"cue_id": "old-g", "cue_type": "g", "cue_name": "Main", "displayName": "Main"}
+    legacy_doc = {
+        "fields": {
+            "name": {"stringValue": "Legacy Service"},
+            "data": {"mapValue": {"fields": {"cues": api._to_firestore_value([legacy_group])}}},
+        }
+    }
+    captured_apply = {}
+
+    with patch.object(api, "get_firebase_id_token", return_value="tok"), \
+         patch.object(api, "get_write_metadata", return_value={"user": "u1", "client": "c1"}), \
+         patch("worshiptools_api.requests.get", return_value=_make_resp(200, legacy_doc)), \
+         patch(
+             "worshiptools_api.requests.patch",
+             side_effect=lambda url, headers=None, json=None: (
+                 captured_apply.setdefault("json", json),
+                 _make_resp(200, {"ok": True}),
+             )[1],
+         ):
+        api.apply_canva_assets_to_cuelist(
+            service_id="svc-legacy",
+            assets={
+                "werbung": {"id": "w-1", "name": "Werbung.pdf"},
+                "title": {"id": "t-1", "name": "Title.png"},
+                "predigt": {"id": "p-1", "name": "Predigt.png"},
+            },
+        )
+
+    cues_apply = api._from_firestore_value(captured_apply["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
+    assert len(cues_apply) == 7
+
+    for cue in cues_apply:
+        assert cue["apps"] == []
+        assert cue["cue_options"] == {}
+        assert isinstance(cue["cue_foreground"], dict) and "type" in cue["cue_foreground"]
+        assert isinstance(cue["cue_background"], dict) and "type" in cue["cue_background"]
+        assert isinstance(cue["cue_background"]["data"], dict)
+
+    groups_apply = [c for c in cues_apply if c.get("cue_type") == "g"]
+    assert len(groups_apply) == 3  # leading Werbung, repaired Main, trailing Werbung
+    for g in groups_apply:
+        assert g["cue_type"] == "g"
+        assert g["cue_name"]
+        assert g["displayName"]
+        assert g["cue_id"]
+        assert g["cue_foreground"] == {"type": ""}
+        assert g["cue_background"] == {"type": "", "data": {"inherit": False}}
+
+    non_groups_apply = [c for c in cues_apply if c.get("cue_type") != "g"]
+    assert all(c["cue_type"] == "" for c in non_groups_apply)
+
+    # Also verify append_assets_to_cuelist repairs legacy headers and emits full fields
+    legacy_doc2 = {
+        "fields": {
+            "name": {"stringValue": "Legacy Service 2"},
+            "data": {"mapValue": {"fields": {"cues": api._to_firestore_value([dict(legacy_group)])}}},
+        }
+    }
+    captured_append = {}
+    with patch.object(api, "get_firebase_id_token", return_value="tok"), \
+         patch.object(api, "get_write_metadata", return_value={"user": "u1", "client": "c1"}), \
+         patch("worshiptools_api.requests.get", return_value=_make_resp(200, legacy_doc2)), \
+         patch(
+             "worshiptools_api.requests.patch",
+             side_effect=lambda url, headers=None, json=None: (
+                 captured_append.setdefault("json", json),
+                 _make_resp(200, {"ok": True}),
+             )[1],
+         ):
+        api.append_assets_to_cuelist(
+            service_id="svc-legacy-2",
+            items=[
+                {"id": "pres-1", "type": "presentation", "name": "Slides.pdf"},
+                {"id": "img-1", "type": "media", "name": "Banner.png"},
+            ],
+            group_name="Medien",
+            auto_advance_seconds=5,
+            auto_advance_loop=True,
+        )
+
+    cues_append = api._from_firestore_value(captured_append["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
+    assert len(cues_append) == 4  # repaired Main, new Medien, Slides.pdf, Banner.png
+    for cue in cues_append:
+        assert cue["apps"] == []
+        assert cue["cue_options"] == {}
+        assert isinstance(cue["cue_foreground"], dict) and "type" in cue["cue_foreground"]
+        assert isinstance(cue["cue_background"], dict) and "type" in cue["cue_background"]
+        assert isinstance(cue["cue_background"]["data"], dict)
+
+    assert cues_append[0]["cue_id"] == "old-g"
+    assert cues_append[0]["cue_foreground"] == {"type": ""}
+    assert cues_append[0]["cue_background"] == {"type": "", "data": {"inherit": False}}
+    assert cues_append[1]["cue_type"] == "g" and cues_append[1]["displayName"] == "Medien"
+    assert cues_append[1]["cue_foreground"] == {"type": ""}
+    assert cues_append[1]["cue_background"] == {"type": "", "data": {"inherit": False}}
+    assert cues_append[2]["cue_type"] == ""
+    assert cues_append[3]["cue_type"] == ""

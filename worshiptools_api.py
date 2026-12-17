@@ -1474,6 +1474,42 @@ class Worshiptools_API:
 
         return best_service if best_score >= 30 else None
 
+    @staticmethod
+    def _make_group_cue(name: str) -> Dict[str, Any]:
+        return {
+            "apps": [],
+            "cue_id": str(uuid.uuid4()),
+            "cue_type": "g",
+            "cue_name": name,
+            "displayName": name,
+            "cue_foreground": {"type": ""},
+            "cue_background": {"type": "", "data": {"inherit": False}},
+            "cue_options": {},
+        }
+
+    @staticmethod
+    def _ensure_presenter_cue_fields(cue: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(cue, dict):
+            return cue
+        cue.setdefault("cue_type", "")
+        if not isinstance(cue.get("apps"), list):
+            cue["apps"] = []
+        if not isinstance(cue.get("cue_options"), dict):
+            cue["cue_options"] = {}
+        fg = cue.get("cue_foreground")
+        if not isinstance(fg, dict):
+            cue["cue_foreground"] = {"type": ""}
+        else:
+            fg.setdefault("type", "")
+        bg = cue.get("cue_background")
+        if not isinstance(bg, dict):
+            cue["cue_background"] = {"type": "", "data": {"inherit": False}}
+        else:
+            bg.setdefault("type", "")
+            if not isinstance(bg.get("data"), dict):
+                bg["data"] = {"inherit": False}
+        return cue
+
     def apply_canva_assets_to_cuelist(
         self,
         service_id: str,
@@ -1533,16 +1569,13 @@ class Worshiptools_API:
             return _is_group(cue) and "main" in _label(cue)
 
         def _make_group(name: str) -> Dict[str, Any]:
-            return {
-                "cue_id": str(uuid.uuid4()),
-                "cue_type": "g",
-                "cue_name": name,
-                "displayName": name,
-            }
+            return self._make_group_cue(name)
 
         def _make_werbung_cue(asset: Dict[str, str]) -> Dict[str, Any]:
             return {
+                "apps": [],
                 "cue_id": str(uuid.uuid4()),
+                "cue_type": "",
                 "cue_name": "",
                 "displayName": asset["name"],
                 "cue_foreground": {
@@ -1553,17 +1586,21 @@ class Worshiptools_API:
                         "autoAdvanceComplete": auto_adv_complete,
                     },
                 },
-                "cue_background": {"type": ""},
+                "cue_background": {"type": "", "data": {"inherit": False}},
+                "cue_options": {},
                 "cue_notes": "",
             }
 
         def _make_media_cue(asset: Dict[str, str]) -> Dict[str, Any]:
             return {
+                "apps": [],
                 "cue_id": str(uuid.uuid4()),
+                "cue_type": "",
                 "cue_name": "",
                 "displayName": asset["name"],
                 "cue_foreground": {"type": ""},
                 "cue_background": _media_bg(asset["id"], loop=False),
+                "cue_options": {},
                 "cue_notes": "",
             }
 
@@ -1734,6 +1771,10 @@ class Worshiptools_API:
                     cue.pop("thumbnail", None)
                     songs_background_updated += 1
 
+        for cue in cues:
+            if isinstance(cue, dict):
+                self._ensure_presenter_cue_fields(cue)
+
         data_fields["cues"] = self._to_firestore_value(cues)
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
         fields["mod"] = {"timestampValue": now_ts}
@@ -1813,7 +1854,9 @@ class Worshiptools_API:
                 continue
             if item_type in ("presentation", "slides"):
                 new_cues.append({
+                    "apps": [],
                     "cue_id": str(uuid.uuid4()),
+                    "cue_type": "",
                     "cue_name": "",
                     "displayName": item_name or "Presentation",
                     "cue_foreground": {
@@ -1824,12 +1867,15 @@ class Worshiptools_API:
                             "autoAdvanceComplete": auto_adv_complete,
                         },
                     },
-                    "cue_background": {"type": ""},
+                    "cue_background": {"type": "", "data": {"inherit": False}},
+                    "cue_options": {},
                     "cue_notes": "",
                 })
             elif item_type == "media":
                 new_cues.append({
+                    "apps": [],
                     "cue_id": str(uuid.uuid4()),
+                    "cue_type": "",
                     "cue_name": "",
                     "displayName": item_name or "Media",
                     "cue_foreground": {"type": ""},
@@ -1838,6 +1884,7 @@ class Worshiptools_API:
                         "media": item_id,
                         "data": {"volume": 100, "scale": "scale", "loop": False, "playbackRate": 1},
                     },
+                    "cue_options": {},
                     "cue_notes": "",
                 })
 
@@ -1867,16 +1914,15 @@ class Worshiptools_API:
                     for offset, nc in enumerate(new_cues):
                         cues.insert(insert_idx + offset, nc)
                 else:
-                    cues.append({
-                        "cue_id": str(uuid.uuid4()),
-                        "cue_type": "g",
-                        "cue_name": clean_group,
-                        "displayName": clean_group,
-                    })
+                    cues.append(self._make_group_cue(clean_group))
                     group_created = True
                     cues.extend(new_cues)
             else:
                 cues.extend(new_cues)
+
+        for cue in cues:
+            if isinstance(cue, dict):
+                self._ensure_presenter_cue_fields(cue)
 
         data_fields["cues"] = self._to_firestore_value(cues)
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"

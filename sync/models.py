@@ -7,7 +7,7 @@ from typing import List, Optional
 @dataclass
 class CanonicalService:
     id: str                         # CT event/appointment id or WT service id
-    type_name: str                  # e.g. "Gottesdienst", "Hilft Ja Nix", "Atempause"
+    type_name: str                  # e.g. "Gottesdienst", "Abendgottesdienst", "Familiengottesdienst"
     name: str                       # Subtitle / specific service title
     start_time: str                 # Normalized local time: YYYY-MM-DDTHH:MM:SS
     notes: str = ""

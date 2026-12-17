@@ -450,13 +450,15 @@ class FirestoreSyncListener:
 
     def _run_loop(self) -> None:
         backoff = 2.0
+        force_refresh_token = False
         while not self._stop_event.is_set():
             wait_seconds = backoff
             try:
                 with self._lock:
                     self._state = "connecting"
                     self._current_targets.clear()
-                fb_token = self.wt.get_firebase_id_token()
+                fb_token = self.wt.get_firebase_id_token(force_refresh=force_refresh_token)
+                force_refresh_token = False
                 sid, gsessionid = self._open_channel(fb_token)
                 session_started_at = time.monotonic()
                 parser = WebChannelFrameParser()
@@ -469,6 +471,7 @@ class FirestoreSyncListener:
                 while not self._stop_event.is_set():
                     if self.wt._is_jwt_expired(fb_token, leeway_seconds=TOKEN_REFRESH_LEEWAY_SECONDS):
                         logger.debug("Refreshing Firebase token for Firestore listener")
+                        force_refresh_token = True
                         break
                     if time.monotonic() - session_started_at > SESSION_MAX_AGE_SECONDS:
                         logger.debug("Rotating Firestore WebChannel session")
@@ -533,8 +536,12 @@ class FirestoreSyncListener:
 
                 if self._stop_event.is_set():
                     break
-                backoff = 2.0
-                wait_seconds = 1.0
+                if time.monotonic() - session_started_at < 5.0:
+                    wait_seconds = backoff
+                    backoff = min(backoff * 2.0, 30.0)
+                else:
+                    backoff = 2.0
+                    wait_seconds = 1.0
             except Exception as e:
                 if self._stop_event.is_set():
                     break

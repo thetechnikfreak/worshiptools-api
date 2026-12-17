@@ -1,0 +1,579 @@
+{
+  "name": "Worshiptools API Workflow Autofill (Fixed)",
+  "nodes": [
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return String($env.WT_API_BASE_URL || 'http://worshiptools-api:5000').replace(/\\/+$/, ''); } catch (e) { return 'http://worshiptools-api:5000'; } })() + '/api/churchtools/services' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -48,
+        1216
+      ],
+      "id": "5c0b92ea-15ae-496d-82ed-f787b4f5a61e",
+      "name": "Fetch Services (ChurchTools)",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_YOUR_WT_API_BEARER_CRED_ID",
+          "name": "WorshipTools API Bearer Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "services",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        272,
+        1264
+      ],
+      "id": "e8d9eb11-49c6-42c8-aa76-877de20e4aa0",
+      "name": "Split Out Services"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        480,
+        1264
+      ],
+      "id": "6bc4f293-2825-49e7-bfdf-60166819ccaf",
+      "name": "Loop Over Services"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "check_has_subtitle",
+              "leftValue": "={{ $json.has_subtitle }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        672,
+        1200
+      ],
+      "id": "7dce5a1d-9311-445f-86e5-59e5ef724953",
+      "name": "Has Subtitle?"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Service has no subtitle: skip creating YouTube streams and Canva slides\nreturn [{\n  json: {\n    skipped: true,\n    reason: \"No subtitle provided\",\n    service_id: $json.id,\n    type: $json.type\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        1648
+      ],
+      "id": "93a65195-3290-46e7-aa63-670fb7a5326a",
+      "name": "Skip - No Subtitle"
+    },
+    {
+      "parameters": {
+        "jsCode": "const dateString = Array.isArray($json.date) ? $json.date[0] : $json.date;\nconst name = String($json.name || $json.subtitle || '').trim();\nconst type = String($json.type || $json.title || 'Gottesdienst').trim();\n\n// 1. Datum parsen: ChurchTools liefert bereits UTC (mit 'Z')\nlet d;\nif (typeof dateString === 'string' && (dateString.endsWith('Z') || dateString.includes('+'))) {\n  // Schon UTC / mit Zeitzone -> direkt nutzen!\n  d = new Date(dateString);\n} else {\n  // WorshipTools lokale Zeit (ohne Offset) -> Offset abziehen\n  const temp = new Date(dateString);\n  const formatter = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Berlin', timeZoneName: 'shortOffset' });\n  const parts = formatter.formatToParts(temp);\n  const offsetString = (parts.find(p => p.type === 'timeZoneName') || {}).value || '+02:00';\n  const offsetHours = parseInt(offsetString.replace('GMT', '').replace('+', '')) || 2;\n  d = new Date(temp.getTime() - (offsetHours * 60 * 60 * 1000));\n}\n\n// 2. Datum für Titel formatieren (DD.MM.YYYY in deutscher Zeit)\nconst formatterDE = new Intl.DateTimeFormat('de-DE', {\n  timeZone: 'Europe/Berlin',\n  day: '2-digit',\n  month: '2-digit',\n  year: 'numeric'\n});\nconst formatted = formatterDE.format(d) + \" \";\nconst designName = name + \" | \" + type + \" \" + formatted;\n\n// 3. YouTube-Schutz: Falls die Zeit bereits vorbei ist, für den Test auf jetzt + 5 Min setzen\nconst now = new Date();\nlet scheduledTime = d;\nif (scheduledTime.getTime() <= now.getTime()) {\n  scheduledTime = new Date(now.getTime() + 5 * 60 * 1000);\n}\n\nreturn [{\n  json: {\n    title: designName,\n    name: name,\n    type: type,\n    dateText: formatted.trim(),\n    scheduledStartTime: scheduledTime.toISOString(), // Korrekte 17:00:00Z (= 19:00 Uhr)\n    is_future: d.getTime() > now.getTime(),\n    service_id: $json.id,\n    source: $json.source\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        864,
+        1136
+      ],
+      "id": "b204e971-06c9-45ff-a4c1-ecf33a48000d",
+      "name": "Format Service & Dates"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "0d63c269-6747-47b2-9a90-7bceaff08401",
+              "leftValue": "={{ $json.type }}",
+              "rightValue": "Special Service",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1104,
+        1344
+      ],
+      "id": "e9a01de7-aca1-4fa8-9e8f-b6ca9dea35f1",
+      "name": "Is Special Service?"
+    },
+    {
+      "parameters": {
+        "resource": "autofill",
+        "brandTemplateId": "EAHX-grZHH8",
+        "data": "={{ JSON.stringify({ title: { type: 'text', text: $json.name } }) }}",
+        "title": "={{ $json.title }}"
+      },
+      "type": "@canva/n8n-nodes-canva.canva",
+      "typeVersion": 1,
+      "position": [
+        1392,
+        1296
+      ],
+      "id": "c3a7512f-71bc-46ac-ad41-6567ef124083",
+      "name": "Canva Autofill (Special Service)",
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "folder",
+        "operation": "moveItem",
+        "itemId": "={{ $json.job.result.design.id }}",
+        "toFolderId": "REPLACE_WITH_FOLDER_ID_SPECIAL"
+      },
+      "type": "@canva/n8n-nodes-canva.canva",
+      "typeVersion": 1,
+      "position": [
+        1584,
+        1216
+      ],
+      "id": "ed71e8ce-c11a-4ff5-a623-194bf8ce5781",
+      "name": "Move to Folder (Special Service)",
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "autofill",
+        "brandTemplateId": "EAHX-gDTVbs",
+        "data": "={{ JSON.stringify({ title: { type: 'text', text: $json.name } }) }}",
+        "title": "={{ $json.title }}"
+      },
+      "type": "@canva/n8n-nodes-canva.canva",
+      "typeVersion": 1,
+      "position": [
+        1328,
+        1520
+      ],
+      "id": "d6bcdc98-1890-4e84-8973-e890eff42c34",
+      "name": "Canva Autofill (Gottesdienst)",
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "folder",
+        "operation": "moveItem",
+        "itemId": "={{ $json.job.result.design.id }}",
+        "toFolderId": "REPLACE_WITH_FOLDER_ID_DEFAULT"
+      },
+      "type": "@canva/n8n-nodes-canva.canva",
+      "typeVersion": 1,
+      "position": [
+        1568,
+        1472
+      ],
+      "id": "f6d127c9-7478-4165-be2f-a8ba73ae47bd",
+      "name": "Move to Folder (Gottesdienst)",
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -304,
+        1312
+      ],
+      "id": "11d8a9a3-e8f1-4b69-9622-6596a3df3f81",
+      "name": "Schedule Trigger1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"snippet\": {\n    \"title\": \"{{ $json.title }}\",\n    \"description\": \"Welcome to our livestream!\\nMore info: https://your-church.example\\n\\nLicenses:\\nCCLI License #XXXXXX\\nCCLI Streaming License #YYYYYY\",\n    \"scheduledStartTime\": \"{{ $json.scheduledStartTime }}\"\n  },\n  \"status\": {\n    \"privacyStatus\": \"public\"\n  },\n  \"contentDetails\": {\n    \"enableAutoStart\": true,\n    \"enableAutoStop\": true\n  }\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1104,
+        1104
+      ],
+      "id": "9bf537f6-b9b5-43f8-be64-48d041c1638f",
+      "name": "YouTube - Create Broadcast1",
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_GOOGLE_OAUTH_CRED_ID",
+          "name": "Google OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://www.googleapis.com/youtube/v3/liveBroadcasts/bind?id={{ $json.id }}&streamId=xZcXCvK2xAwHoAxMfDGRBw1748423366112171&part=id,contentDetails",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "youTubeOAuth2Api",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1344,
+        1104
+      ],
+      "id": "216ad162-5641-48ab-9f29-bd9103534bb4",
+      "name": "YouTube - Bind to Stream1",
+      "credentials": {
+        "youTubeOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_YOUTUBE_OAUTH_CRED_ID",
+          "name": "YouTube OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1584,
+        1728
+      ],
+      "id": "e651ba0b-1ccb-4777-bab2-df76fb26bd9b",
+      "name": "Merge Branches1"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        336,
+        1056
+      ],
+      "id": "f5a3ff86-fb61-45a8-a5fc-45cbec0b826c",
+      "name": "No New Services"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "a935f979-6173-4a76-a172-88b4e01d9b3d",
+              "leftValue": "={{ $json.count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        128,
+        1184
+      ],
+      "id": "79cb993f-28c9-447d-9b52-8c83e51068a2",
+      "name": "If"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Fetch Services (ChurchTools)": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out Services": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Services",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Services": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Has Subtitle?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Subtitle?": {
+      "main": [
+        [
+          {
+            "node": "Format Service & Dates",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip - No Subtitle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip - No Subtitle": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Services",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Service & Dates": {
+      "main": [
+        [
+          {
+            "node": "YouTube - Create Broadcast1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Is Special Service?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Special Service?": {
+      "main": [
+        [
+          {
+            "node": "Canva Autofill (Special Service)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Canva Autofill (Gottesdienst)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Canva Autofill (Special Service)": {
+      "main": [
+        [
+          {
+            "node": "Move to Folder (Special Service)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move to Folder (Special Service)": {
+      "main": [
+        [
+          {
+            "node": "Merge Branches1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Canva Autofill (Gottesdienst)": {
+      "main": [
+        [
+          {
+            "node": "Move to Folder (Gottesdienst)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move to Folder (Gottesdienst)": {
+      "main": [
+        [
+          {
+            "node": "Merge Branches1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger1": {
+      "main": [
+        [
+          {
+            "node": "Fetch Services (ChurchTools)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YouTube - Create Broadcast1": {
+      "main": [
+        [
+          {
+            "node": "YouTube - Bind to Stream1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YouTube - Bind to Stream1": {
+      "main": [
+        [
+          {
+            "node": "Merge Branches1",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Branches1": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Services",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "No New Services",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Split Out Services",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "f354e121-fc9f-44c1-955b-37b6a0f42891",
+  "nodeGroups": [],
+  "id": "hPlPlhaSpsorQmgi",
+  "tags": []
+}

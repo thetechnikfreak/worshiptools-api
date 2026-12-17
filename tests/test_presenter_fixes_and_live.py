@@ -327,7 +327,7 @@ def test_upload_media_presentation_pdf_omits_raw_pdf_and_fileurl(monkeypatch):
 
 def test_upload_media_presentation_pptx_extracts_notes_and_skips_legacy_cache(monkeypatch, tmp_path):
     api = _make_wt_api(monkeypatch)
-    api._request_root = MagicMock(return_value={"id": "u-9", "firstName": "Paul"})
+    api._request_root = MagicMock(return_value={"id": "u-9", "firstName": "Alex"})
     monkeypatch.setenv("APPDATA", str(tmp_path))
     legacy_dir = tmp_path / "WorshipTools Library" / "acc-123"
     legacy_dir.mkdir(parents=True)
@@ -1104,3 +1104,697 @@ def test_flask_sync_status_includes_firestore_listener(monkeypatch):
     assert body["success"] is True
     assert "firestore_listener" in body
     assert body["firestore_listener"]["collections"] == ["cuelists", "songs"]
+
+
+# ---------------------------------------------------------------------------
+# Canva overwrite, cuelist auto-placement & Team Web Portal tests
+# ---------------------------------------------------------------------------
+
+def test_find_library_item_by_name_and_overwrite_image_and_presentation(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-1", "firstName": "Alex"})
+
+    page1 = {
+        "documents": [
+            {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/media/old-img-id",
+                "fields": {
+                    "name": {"stringValue": "title_freue dich welt.png"},
+                    "mod": {"timestampValue": "2026-12-01T10:00:00Z"},
+                },
+            },
+            {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/media/new-img-id",
+                "fields": {
+                    "name": {"stringValue": "Title_Freue dich Welt.JPG"},
+                    "mod": {"timestampValue": "2026-12-10T10:00:00Z"},
+                },
+            },
+        ],
+        "nextPageToken": "tok-2",
+    }
+    page2 = {
+        "documents": [
+            {
+                "name": "projects/p/databases/(default)/documents/accounts/acc-123/slides/existing-pres-id",
+                "fields": {
+                    "name": {"stringValue": "werbung_freue dich welt.pdf"},
+                    "mod": {"timestampValue": "2026-12-12T08:00:00Z"},
+                },
+            },
+        ],
+    }
+
+    get_calls = []
+
+    def fake_get(url, headers=None, params=None):
+        get_calls.append((url, params))
+        if params and params.get("pageToken") == "tok-2":
+            return _make_resp(200, page2)
+        return _make_resp(200, page1)
+
+    patch_calls = []
+
+    def fake_patch(url, headers=None, json=None):
+        patch_calls.append((url, json))
+        return _make_resp(200, {"name": url})
+
+    jpeg = _make_jpeg_bytes()
+
+    with patch("worshiptools_api.requests.get", side_effect=fake_get), \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch), \
+         patch.object(api, "_check_storage_quota"), \
+         patch.object(api, "_upload_to_firebase_storage", return_value={}):
+        assert api.find_library_item_by_name("media", "Title_Freue dich Welt") == "new-img-id"
+        img_res = api.upload_media_image("Title_Freue dich Welt", jpeg, overwrite=True)
+
+        assert api.find_library_item_by_name("slides", "Werbung_Freue dich Welt.pdf") == "existing-pres-id"
+        pres_res = api.upload_media_presentation("Werbung_Freue dich Welt.pdf", b"%PDF-1.7 fake", overwrite=True)
+
+    assert img_res["id"] == "new-img-id"
+    assert img_res["overwritten"] is True
+    assert any(u.endswith("/media/new-img-id") for u, _ in patch_calls)
+
+    assert pres_res["id"] == "existing-pres-id"
+    assert pres_res["overwritten"] is True
+    assert any(u.endswith("/slides/existing-pres-id") for u, _ in patch_calls)
+
+
+def test_apply_canva_assets_to_cuelist_updates_existing_and_sets_8s_loop(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-1", "firstName": "Alex"})
+
+    raw_cues = [
+        {"cue_id": "g1", "cue_type": "g", "cue_name": "Werbung", "displayName": "Werbung"},
+        {
+            "cue_id": "w1",
+            "cue_name": "",
+            "displayName": "Werbung_Old.pdf",
+            "cue_foreground": {"type": "slides", "presentation": "old-p", "data": {}},
+            "cue_background": {"type": ""},
+        },
+        {"cue_id": "g2", "cue_type": "g", "cue_name": "Main", "displayName": "Main"},
+        {
+            "cue_id": "t1",
+            "cue_name": "",
+            "displayName": "Title_Old",
+            "cue_foreground": {"type": ""},
+            "cue_background": {"type": "media", "media": "old-t", "data": {}},
+            "thumbnail": "data:image/png;base64,stale",
+        },
+        {
+            "cue_id": "s1",
+            "cue_name": "",
+            "displayName": "Song 1",
+            "cue_foreground": {"type": "text", "text": "song-1"},
+            "cue_background": {"type": "media", "media": "old-bg", "data": {}},
+            "thumbnail": "data:image/png;base64,stale-song",
+        },
+        {
+            "cue_id": "t2",
+            "cue_name": "",
+            "displayName": "Titel_Old2",
+            "cue_foreground": {"type": ""},
+            "cue_background": {"type": "media", "media": "old-t2", "data": {}},
+        },
+        {
+            "cue_id": "s2",
+            "cue_name": "",
+            "displayName": "Song 2",
+            "cue_foreground": {"type": "text", "text": "song-2"},
+            "cue_background": {"type": ""},
+        },
+        {
+            "cue_id": "p1",
+            "cue_name": "",
+            "displayName": "Predigt_Old",
+            "cue_foreground": {"type": ""},
+            "cue_background": {"type": "media", "media": "old-pr", "data": {}},
+        },
+        {"cue_id": "g3", "cue_type": "g", "cue_name": "Werbung", "displayName": "Werbung"},
+        {
+            "cue_id": "w2",
+            "cue_name": "",
+            "displayName": "Werbung_Old2.pdf",
+            "cue_foreground": {"type": "slides", "presentation": "old-p2", "data": {}},
+            "cue_background": {"type": ""},
+        },
+    ]
+
+    doc = {
+        "fields": {
+            "name": {"stringValue": "Freue dich, Welt!"},
+            "post": {"timestampValue": "2026-11-01T12:00:00Z"},
+            "mod": {"timestampValue": "2026-12-01T12:00:00Z"},
+            "data": {"mapValue": {"fields": {"cues": api._to_firestore_value(raw_cues)}}},
+        }
+    }
+
+    captured = {}
+
+    def fake_patch(url, headers=None, json=None):
+        captured["json"] = json
+        return _make_resp(200, {"ok": True})
+
+    with patch("worshiptools_api.requests.get", return_value=_make_resp(200, doc)), \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch):
+        summary = api.apply_canva_assets_to_cuelist(
+            "svc-sunday",
+            {
+                "werbung": {"id": "new-werbung", "name": "Werbung_New.pdf"},
+                "title": {"id": "new-title", "name": "Title_New"},
+                "predigt": {"id": "new-predigt", "name": "Predigt_New"},
+                "clear": {"id": "new-clear", "name": "Clear_New"},
+            },
+            auto_advance_seconds=8,
+            auto_advance_loop=True,
+            set_song_background=True,
+        )
+
+    assert summary["werbung_updated"] == 2
+    assert summary["werbung_inserted"] == 0
+    assert summary["title_updated"] == 2
+    assert summary["predigt_updated"] == 1
+    assert summary["songs_background_updated"] == 2
+    assert summary["auto_advance_seconds"] == 8
+    assert summary["auto_advance_loop"] is True
+
+    # Preserve post timestamp
+    assert captured["json"]["fields"]["post"]["timestampValue"] == "2026-11-01T12:00:00Z"
+
+    updated_cues = api._from_firestore_value(captured["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
+    for w_cue in (updated_cues[1], updated_cues[9]):
+        assert w_cue["displayName"] == "Werbung_New.pdf"
+        assert w_cue["cue_foreground"]["type"] == "slides"
+        assert w_cue["cue_foreground"]["presentation"] == "new-werbung"
+        assert w_cue["cue_foreground"]["data"]["autoAdvance"] == "8"
+        assert w_cue["cue_foreground"]["data"]["autoAdvanceComplete"] == "loop"
+
+    assert updated_cues[3]["cue_background"]["media"] == "new-title"
+    assert "thumbnail" not in updated_cues[3]
+    assert updated_cues[5]["cue_background"]["media"] == "new-title"
+    assert updated_cues[7]["cue_background"]["media"] == "new-predigt"
+
+    for s_cue in (updated_cues[4], updated_cues[6]):
+        assert s_cue["cue_background"]["media"] == "new-clear"
+        assert s_cue["cue_background"]["data"]["loop"] is True
+        assert "thumbnail" not in s_cue
+
+
+def test_apply_canva_assets_to_cuelist_inserts_missing_cues(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-1", "firstName": "Alex"})
+
+    raw_cues = [
+        {"cue_id": "g-main", "cue_type": "g", "cue_name": "Main", "displayName": "Main"},
+        {
+            "cue_id": "song-1",
+            "cue_name": "",
+            "displayName": "Amazing Grace",
+            "cue_foreground": {"type": "text", "text": "s-1"},
+            "cue_background": {"type": ""},
+        },
+    ]
+    doc = {
+        "fields": {
+            "name": {"stringValue": "4. Advent"},
+            "data": {"mapValue": {"fields": {"cues": api._to_firestore_value(raw_cues)}}},
+        }
+    }
+    captured = {}
+
+    def fake_patch(url, headers=None, json=None):
+        captured["json"] = json
+        return _make_resp(200, {"ok": True})
+
+    with patch("worshiptools_api.requests.get", return_value=_make_resp(200, doc)), \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch):
+        summary = api.apply_canva_assets_to_cuelist(
+            "svc-empty",
+            {
+                "werbung": {"id": "w-id", "name": "Werbung_Advent.pdf"},
+                "title": {"id": "t-id", "name": "Title_Advent"},
+                "predigt": {"id": "p-id", "name": "Predigt_Advent"},
+                "clear": {"id": "c-id", "name": "Clear_Advent"},
+            },
+        )
+
+    assert summary["main_group_created"] is False
+    assert summary["werbung_groups_created"] == 2
+    assert summary["werbung_inserted"] == 2
+    assert summary["werbung_updated"] == 0
+    assert summary["title_inserted"] == 1
+    assert summary["predigt_inserted"] == 1
+    assert summary["songs_background_updated"] == 1
+
+    cues = api._from_firestore_value(captured["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
+    # [Werbung, w1, Main, Title, Song (Clear BG), Predigt, Werbung, w2]
+    assert len(cues) == 8
+    assert cues[0]["cue_type"] == "g" and cues[0]["displayName"] == "Werbung"
+    assert cues[1]["cue_foreground"]["presentation"] == "w-id"
+    assert cues[1]["cue_foreground"]["data"] == {"autoAdvance": "8", "autoAdvanceComplete": "loop"}
+    assert cues[2]["cue_type"] == "g" and cues[2]["displayName"] == "Main"
+    assert cues[3]["displayName"] == "Title_Advent"
+    assert cues[4]["cue_background"]["media"] == "c-id"
+    assert cues[5]["displayName"] == "Predigt_Advent"
+    assert cues[6]["cue_type"] == "g" and cues[6]["displayName"] == "Werbung"
+    assert cues[7]["cue_foreground"]["presentation"] == "w-id"
+    assert cues[7]["cue_foreground"]["data"] == {"autoAdvance": "8", "autoAdvanceComplete": "loop"}
+
+
+def test_apply_canva_assets_to_cuelist_creates_main_and_two_werbung_on_song_only_cuelist(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    api._request_root = MagicMock(return_value={"id": "u-1", "firstName": "Alex"})
+
+    assets = {
+        "werbung": {"id": "w-id", "name": "Werbung_Test.pdf"},
+        "title": {"id": "t-id", "name": "Title_Test"},
+        "predigt": {"id": "p-id", "name": "Predigt_Test"},
+        "clear": {"id": "c-id", "name": "Clear_Test"},
+    }
+
+    # Case 1: Song-only cuelist with no groups at all
+    song_only_doc = {
+        "fields": {
+            "name": {"stringValue": "Song Only"},
+            "data": {
+                "mapValue": {
+                    "fields": {
+                        "cues": api._to_firestore_value([
+                            {
+                                "cue_id": "song-1",
+                                "cue_name": "",
+                                "displayName": "Song 1",
+                                "cue_foreground": {"type": "text", "text": "s-1"},
+                                "cue_background": {"type": ""},
+                            }
+                        ])
+                    }
+                }
+            },
+        }
+    }
+    captured1 = {}
+    with patch("worshiptools_api.requests.get", return_value=_make_resp(200, song_only_doc)), \
+         patch("worshiptools_api.requests.patch", side_effect=lambda url, headers=None, json=None: (captured1.setdefault("json", json), _make_resp(200, {"ok": True}))[1]):
+        res1 = api.apply_canva_assets_to_cuelist("svc-songs", assets)
+
+    assert res1["main_group_created"] is True
+    assert res1["werbung_groups_created"] == 2
+    assert res1["werbung_inserted"] == 2
+    cues1 = api._from_firestore_value(captured1["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
+    assert [(c.get("cue_type"), c["displayName"]) for c in cues1] == [
+        ("g", "Werbung"),
+        (None, "Werbung_Test.pdf"),
+        ("g", "Main"),
+        (None, "Title_Test"),
+        (None, "Song 1"),
+        (None, "Predigt_Test"),
+        ("g", "Werbung"),
+        (None, "Werbung_Test.pdf"),
+    ]
+    assert cues1[4]["cue_background"]["media"] == "c-id"
+    assert cues1[1]["cue_foreground"]["data"] == {"autoAdvance": "8", "autoAdvanceComplete": "loop"}
+    assert cues1[7]["cue_foreground"]["data"] == {"autoAdvance": "8", "autoAdvanceComplete": "loop"}
+
+    # Case 2: Leading Werbung + Main only -> updates w1 in-place and adds trailing Werbung + w2
+    partial_doc = {
+        "fields": {
+            "name": {"stringValue": "One Werbung"},
+            "data": {
+                "mapValue": {
+                    "fields": {
+                        "cues": api._to_firestore_value([
+                            {"cue_id": "g-w1", "cue_type": "g", "cue_name": "Werbung", "displayName": "Werbung"},
+                            {
+                                "cue_id": "w-old",
+                                "cue_name": "",
+                                "displayName": "Werbung_Old.pdf",
+                                "cue_foreground": {"type": "slides", "presentation": "old-w", "data": {}},
+                                "cue_background": {"type": ""},
+                            },
+                            {"cue_id": "g-main", "cue_type": "g", "cue_name": "Main", "displayName": "Main"},
+                            {
+                                "cue_id": "song-1",
+                                "cue_name": "",
+                                "displayName": "Song 1",
+                                "cue_foreground": {"type": "text", "text": "s-1"},
+                                "cue_background": {"type": ""},
+                            },
+                        ])
+                    }
+                }
+            },
+        }
+    }
+    captured2 = {}
+    with patch("worshiptools_api.requests.get", return_value=_make_resp(200, partial_doc)), \
+         patch("worshiptools_api.requests.patch", side_effect=lambda url, headers=None, json=None: (captured2.setdefault("json", json), _make_resp(200, {"ok": True}))[1]):
+        res2 = api.apply_canva_assets_to_cuelist("svc-partial", assets)
+
+    assert res2["main_group_created"] is False
+    assert res2["werbung_groups_created"] == 1
+    assert res2["werbung_updated"] == 1
+    assert res2["werbung_inserted"] == 1
+    cues2 = api._from_firestore_value(captured2["json"]["fields"]["data"]["mapValue"]["fields"]["cues"])
+    assert cues2[1]["cue_id"] == "w-old"
+    assert cues2[1]["cue_foreground"]["presentation"] == "w-id"
+    assert cues2[6]["cue_type"] == "g" and cues2[6]["displayName"] == "Werbung"
+    assert cues2[7]["cue_foreground"]["presentation"] == "w-id"
+
+
+def test_upload_urls_auto_applies_to_matched_cuelist(monkeypatch):
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-token")
+    monkeypatch.setenv("WORSHIPTOOLS_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("SYNC_API_KEY", "secret-key")
+    monkeypatch.setenv("CT_URL", "https://example.church.tools")
+    monkeypatch.setenv("CT_TOKEN", "ct-test")
+
+    main_mod = importlib.reload(sys.modules["main"]) if "main" in sys.modules else importlib.import_module("main")
+
+    fake_resp = MagicMock()
+    fake_resp.content = b"dummy-bytes"
+    fake_resp.raise_for_status.return_value = None
+
+    def fake_upload_img(name, image_bytes, media_id=None, overwrite=True):
+        assert overwrite is True
+        return {"id": f"id-{name}", "name": name, "overwritten": True}
+
+    def fake_upload_pres(name, pptx_bytes, media_id=None, overwrite=True):
+        assert overwrite is True
+        return {"id": "id-werbung", "name": name, "slides": 3, "overwritten": False}
+
+    apply_mock = MagicMock(return_value={"service_id": "svc-13", "werbung_updated": 2, "auto_advance_seconds": 8})
+    default_bg_mock = MagicMock(return_value={"media_id": "id-Clear_13.12.2026", "updated": True})
+
+    with patch("requests.get", return_value=fake_resp), \
+         patch.object(main_mod.wt_api, "upload_media_image", side_effect=fake_upload_img), \
+         patch.object(main_mod.wt_api, "upload_media_presentation", side_effect=fake_upload_pres), \
+         patch.object(
+             main_mod.wt_api,
+             "list_upcoming_services",
+             return_value=[
+                 {
+                     "id": "svc-13",
+                     "name": "Freue dich Welt",
+                     "type": "Gottesdienst",
+                     "times": ["2026-12-13T10:00:00"],
+                     "date_iso": "2026-12-13",
+                     "date_de": "13.12.2026",
+                     "label": "13.12.2026 · Gottesdienst – Freue dich Welt",
+                 }
+             ],
+         ), \
+         patch.object(main_mod.wt_api, "apply_canva_assets_to_cuelist", apply_mock), \
+         patch.object(main_mod.wt_api, "set_default_service_background", default_bg_mock):
+        client = main_mod.app.test_client()
+        r = client.post(
+            "/api/upload-urls",
+            headers={"Authorization": "Bearer secret-key"},
+            json={
+                "title": "Freue dich Welt | Gottesdienst 13.12.2026",
+                "files": [
+                    {"name": "Title_13.12.2026.png", "url": "https://cdn.example/1.png"},
+                    {"name": "Predigt_13.12.2026.png", "url": "https://cdn.example/2.png"},
+                    {"name": "Clear_13.12.2026.png", "url": "https://cdn.example/3.png"},
+                    {"name": "Werbung_13.12.2026.pdf", "url": "https://cdn.example/w.pdf"},
+                ],
+            },
+        )
+
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["success"] is True
+    assert body["count"] == 4
+    assert body["cuelist"]["service_id"] == "svc-13"
+    assert body["default_background"] == {
+        "media_id": "id-Clear_13.12.2026",
+        "name": "Clear_13.12.2026",
+        "updated": True,
+    }
+    apply_mock.assert_called_once()
+    default_bg_mock.assert_called_once_with("id-Clear_13.12.2026")
+    kwargs = apply_mock.call_args.kwargs
+    assert kwargs["service_id"] == "svc-13"
+    assert kwargs["auto_advance_seconds"] == 8
+    assert kwargs["auto_advance_loop"] is True
+    assert kwargs["set_song_background"] is True
+    assert set(kwargs["assets"].keys()) == {"title", "predigt", "clear", "werbung"}
+
+
+def test_set_default_service_background_patches_account_doc(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    calls = []
+
+    def fake_patch(url, headers=None, params=None, json=None):
+        calls.append((url, dict(headers or {}), params, json))
+        if len(calls) == 1:
+            return _make_resp(401)
+        return _make_resp(200, {"name": url})
+
+    with patch.object(api, "get_firebase_id_token", side_effect=["tok-1", "tok-2"]) as mock_tok, \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch):
+        res = api.set_default_service_background("clear-media-1")
+
+    assert res == {"media_id": "clear-media-1", "updated": True}
+    assert mock_tok.call_count == 2
+    assert calls[0][0].endswith("/accounts/acc-123")
+    assert calls[0][1]["Authorization"] == "Bearer tok-1"
+    assert calls[1][1]["Authorization"] == "Bearer tok-2"
+    assert calls[1][2] == {"updateMask.fieldPaths": "defaultCueBackground"}
+    assert calls[1][3] == {"fields": {"defaultCueBackground": {"stringValue": "clear-media-1"}}}
+
+
+def test_portal_routes_html_auth_and_endpoints(monkeypatch):
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-token")
+    monkeypatch.setenv("WORSHIPTOOLS_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("SYNC_API_KEY", "api-key-1")
+    monkeypatch.setenv("PORTAL_ACCESS_CODE", "team-secret")
+    monkeypatch.setenv("N8N_WEBHOOK_BASE_URL", "https://n8n.example/webhook")
+    monkeypatch.setenv("PORTAL_N8N_SECRET", "n8n-shared")
+    monkeypatch.setenv("CT_URL", "https://example.church.tools")
+    monkeypatch.setenv("CT_TOKEN", "ct-test")
+
+    main_mod = importlib.reload(sys.modules["main"]) if "main" in sys.modules else importlib.import_module("main")
+    client = main_mod.app.test_client()
+
+    # HTML pages are reachable
+    for path in ("/canva", "/portal", "/canva/privacy", "/canva/terms"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert "text/html" in resp.content_type
+
+    # Portal API enforces PORTAL_ACCESS_CODE
+    assert client.get("/api/portal/services").status_code == 401
+    with patch.object(main_mod.wt_api, "list_upcoming_services", return_value=[{"id": "s1", "label": "S1"}]):
+        ok_svc = client.get("/api/portal/services", headers={"X-Portal-Code": "team-secret"})
+        assert ok_svc.status_code == 200
+        assert ok_svc.get_json()["services"] == [{"id": "s1", "label": "S1"}]
+
+    # /api/portal/publish extracts designId from Canva URL and sends X-Portal-Secret
+    post_mock = MagicMock(return_value=_make_resp(200, {"ok": True, "count": 4}))
+    with patch("requests.post", post_mock):
+        pub_r = client.post(
+            "/api/portal/publish",
+            headers={"X-Portal-Code": "team-secret"},
+            json={
+                "designId": "https://www.canva.com/design/DAGabc12345/edit",
+                "title": "Test 13.12.2026",
+                "auto_advance_seconds": 8,
+            },
+        )
+    assert pub_r.status_code == 200
+    assert pub_r.get_json()["ok"] is True
+    assert post_mock.call_args.args[0] == "https://n8n.example/webhook/canva-download"
+    assert post_mock.call_args.kwargs["headers"]["X-Portal-Secret"] == "n8n-shared"
+    assert post_mock.call_args.kwargs["json"]["designId"] == "DAGabc12345"
+
+    # /api/worshiptools/cuelists and /api/storage/stats enforce SYNC_API_KEY
+    assert client.get("/api/worshiptools/cuelists").status_code == 401
+    with patch.object(main_mod.wt_api, "list_upcoming_services", return_value=[{"id": "s1"}]):
+        cl_r = client.get("/api/worshiptools/cuelists", headers={"Authorization": "Bearer api-key-1"})
+        assert cl_r.status_code == 200
+        assert cl_r.get_json()["count"] == 1
+
+    with patch.object(main_mod.wt_api, "get_storage_stats", return_value={"used_bytes": 500, "quota_bytes": 1000}):
+        st_r = client.get("/api/storage/stats", headers={"Authorization": "Bearer api-key-1"})
+        assert st_r.status_code == 200
+        assert st_r.get_json()["percent_used"] == 50.0
+
+
+def test_firestore_listener_force_refreshes_near_expiry_token(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    listener = FirestoreSyncListener(api, on_change=lambda info: None, debounce_seconds=0.05)
+
+    calls = []
+
+    def fake_get_token(force_refresh=False):
+        calls.append(force_refresh)
+        if len(calls) == 1:
+            return "near-expiry-jwt"
+        listener._stop_event.set()
+        return "fresh-jwt"
+
+    def fake_is_expired(tok, leeway_seconds=60):
+        # First token is near expiry at leeway=300; second stops immediately
+        return tok == "near-expiry-jwt" and leeway_seconds >= 300
+
+    api.get_firebase_id_token = MagicMock(side_effect=fake_get_token)
+    api._is_jwt_expired = MagicMock(side_effect=fake_is_expired)
+    listener._open_channel = MagicMock(return_value=("sid-1", "gs-1"))
+    listener._stop_event.wait = MagicMock(return_value=False)
+
+    listener._run_loop()
+
+    assert calls == [False, True]
+    assert listener._open_channel.call_count == 2
+    assert listener._stop_event.wait.called
+    # Rapid reconnect must back off (>= 2.0s), not loop every 1.0s
+    assert listener._stop_event.wait.call_args.kwargs["timeout"] >= 2.0
+
+
+def test_append_assets_to_cuelist_groups_and_auto_advance(monkeypatch):
+    api = _make_wt_api(monkeypatch)
+    initial_cues = [
+        {"cue_id": "g-main", "cue_type": "g", "cue_name": "Main", "displayName": "Main"},
+        {"cue_id": "c-song", "cue_name": "", "displayName": "Song 1", "cue_foreground": {"type": "text"}, "cue_background": {"type": ""}},
+        {"cue_id": "g-end", "cue_type": "g", "cue_name": "Closing", "displayName": "Closing"},
+    ]
+
+    def _make_doc(cues_list):
+        return {
+            "fields": {
+                "name": {"stringValue": "Sunday Service"},
+                "data": {"mapValue": {"fields": {"cues": api._to_firestore_value(cues_list)}}},
+            }
+        }
+
+    saved_docs = []
+
+    def fake_get(url, headers=None):
+        return _make_resp(200, _make_doc(saved_docs[-1] if saved_docs else initial_cues))
+
+    def fake_patch(url, headers=None, json=None):
+        cues_val = api._from_firestore_value(json["fields"]["data"]["mapValue"]["fields"]["cues"])
+        saved_docs.append(cues_val)
+        return _make_resp(200, json)
+
+    with patch.object(api, "get_firebase_id_token", return_value="tok"), \
+         patch.object(api, "get_write_metadata", return_value={"user": "u1", "client": "c1"}), \
+         patch("worshiptools_api.requests.get", side_effect=fake_get), \
+         patch("worshiptools_api.requests.patch", side_effect=fake_patch):
+        # 1. Insert into existing group (case-insensitive)
+        r1 = api.append_assets_to_cuelist(
+            service_id="svc-1",
+            items=[
+                {"id": "img-1", "type": "media", "name": "Slide 01"},
+                {"id": "pdf-1", "type": "presentation", "name": "Ads.pdf"},
+            ],
+            group_name="main",
+            auto_advance_seconds=6,
+            auto_advance_loop=True,
+        )
+        assert r1["mode"] == "append"
+        assert r1["group_created"] is False
+        assert r1["items_inserted"] == 2
+        cues1 = saved_docs[-1]
+        assert [c["displayName"] for c in cues1] == ["Main", "Song 1", "Slide 01", "Ads.pdf", "Closing"]
+        assert cues1[2]["cue_background"]["media"] == "img-1"
+        assert cues1[3]["cue_foreground"]["presentation"] == "pdf-1"
+        assert cues1[3]["cue_foreground"]["data"] == {"autoAdvance": "6", "autoAdvanceComplete": "loop"}
+
+        # 2. Insert into new group
+        r2 = api.append_assets_to_cuelist(
+            service_id="svc-1",
+            items=[{"id": "img-2", "type": "media", "name": "Slide 02"}],
+            group_name="Medien",
+        )
+        assert r2["group_created"] is True
+        cues2 = saved_docs[-1]
+        assert cues2[-2]["cue_type"] == "g"
+        assert cues2[-2]["displayName"] == "Medien"
+        assert cues2[-1]["displayName"] == "Slide 02"
+
+        # 3. Append with no group
+        r3 = api.append_assets_to_cuelist(
+            service_id="svc-1",
+            items=[{"id": "img-3", "type": "media", "name": "Slide 03"}],
+            group_name=None,
+        )
+        assert r3["group_name"] is None
+        assert r3["group_created"] is False
+        assert saved_docs[-1][-1]["displayName"] == "Slide 03"
+
+
+def test_upload_urls_cuelist_modes_and_per_file_default_bg(monkeypatch):
+    monkeypatch.setenv("WORSHIPTOOLS_TOKEN", "test-token")
+    monkeypatch.setenv("WORSHIPTOOLS_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("SYNC_API_KEY", "api-key-1")
+    monkeypatch.setenv("CT_URL", "https://example.church.tools")
+    monkeypatch.setenv("CT_TOKEN", "ct-test")
+
+    main_mod = importlib.reload(sys.modules["main"]) if "main" in sys.modules else importlib.import_module("main")
+    client = main_mod.app.test_client()
+    hdr = {"Authorization": "Bearer api-key-1"}
+
+    def fake_upload_img(name, image_bytes, overwrite=True):
+        return {"id": f"id-{name}", "name": name, "overwritten": False}
+
+    def fake_upload_pres(name, pptx_bytes, overwrite=True):
+        return {"id": f"id-{name}", "name": name, "overwritten": False}
+
+    with patch("requests.get", return_value=SimpleNamespace(content=b"bytes", raise_for_status=lambda: None)), \
+         patch.object(main_mod.wt_api, "upload_media_image", side_effect=fake_upload_img), \
+         patch.object(main_mod.wt_api, "upload_media_presentation", side_effect=fake_upload_pres), \
+         patch.object(main_mod.wt_api, "find_service_by_title_or_date", return_value={"id": "svc-99"}) as match_mock, \
+         patch.object(main_mod.wt_api, "apply_canva_assets_to_cuelist") as smart_mock, \
+         patch.object(main_mod.wt_api, "append_assets_to_cuelist", return_value={"service_id": "svc-99", "mode": "append", "items_inserted": 2}) as append_mock, \
+         patch.object(main_mod.wt_api, "set_default_service_background", return_value={"media_id": "id-MyBg", "updated": True}) as bg_mock:
+
+        # cuelist_mode = "none" skips cuelist updates cleanly
+        r_none = client.post(
+            "/api/upload-urls",
+            headers=hdr,
+            json={
+                "title": "Generic 13.12.2026",
+                "cuelist_mode": "none",
+                "files": [{"name": "Title_Test.png", "url": "https://cdn.example/t.png"}],
+            },
+        )
+        assert r_none.status_code == 200
+        assert r_none.get_json()["cuelist"] is None
+        smart_mock.assert_not_called()
+        append_mock.assert_not_called()
+        match_mock.assert_not_called()
+
+        # cuelist_mode = "append" + per-file set_as_default_background
+        r_app = client.post(
+            "/api/upload-urls",
+            headers=hdr,
+            json={
+                "title": "Generic 13.12.2026",
+                "cuelist_mode": "append",
+                "cuelist_group": "Medien",
+                "service_id": "svc-99",
+                "auto_advance_seconds": 5,
+                "auto_advance_loop": False,
+                "set_default_background": False,
+                "files": [
+                    {"name": "MyBg.png", "url": "https://cdn.example/bg.png", "set_as_default_background": True},
+                    {"name": "Deck.pdf", "url": "https://cdn.example/d.pdf"},
+                ],
+            },
+        )
+        assert r_app.status_code == 200
+        body = r_app.get_json()
+        assert body["cuelist"]["mode"] == "append"
+        assert body["default_background"] == {"media_id": "id-MyBg", "name": "MyBg", "updated": True}
+        smart_mock.assert_not_called()
+        append_mock.assert_called_once()
+        akw = append_mock.call_args.kwargs
+        assert akw["service_id"] == "svc-99"
+        assert akw["group_name"] == "Medien"
+        assert akw["auto_advance_seconds"] == 5
+        assert akw["auto_advance_loop"] is False
+        assert len(akw["items"]) == 2
+        bg_mock.assert_called_once_with("id-MyBg")

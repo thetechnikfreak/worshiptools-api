@@ -1,0 +1,1940 @@
+{
+  "name": "Canva Service Publisher v2 (Team & Portal)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "canva-context",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "ctx-wh",
+      "name": "Context Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        -1100
+      ],
+      "webhookId": "b2c3d4e5-0001-4000-8000-000000000001"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/apps/' + ($env.CANVA_APP_ID || 'AAHOGKgSIF8') + '/jwks'; } catch (e) { return 'https://api.canva.com/rest/v1/apps/AAHOGKgSIF8/jwks'; } })() }}",
+        "options": {}
+      },
+      "id": "ctx-jwks",
+      "name": "Get Canva Keys Ctx",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        -1100
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Editable fallback values (used if n8n blocks $env in Code nodes):\nconst FALLBACK_ALLOWED_BRAND_IDS = []; // e.g. ['YOUR_CANVA_TEAM_BRAND_ID=']\nconst FALLBACK_ALLOWED_USER_IDS = []; // optional fallback Canva userId list\nconst FALLBACK_TEAM_ACCESS_CODE = '';\nconst FALLBACK_PORTAL_SECRET = '';\n\nlet envBlocked = false;\nfunction readEnv(name, fallback = '') {\n  try {\n    if (typeof $env !== 'undefined' && $env && $env[name] !== undefined && $env[name] !== null) {\n      return String($env[name]);\n    }\n  } catch (e) {\n    envBlocked = true;\n  }\n  try {\n    if (typeof process !== 'undefined' && process.env && process.env[name] !== undefined) {\n      return String(process.env[name]);\n    }\n  } catch (e) {}\n  return fallback;\n}\n\nconst ALLOWED_BRAND_IDS = [\n  ...FALLBACK_ALLOWED_BRAND_IDS,\n  ...readEnv('CANVA_ALLOWED_BRAND_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst ALLOWED_USER_IDS = [\n  ...FALLBACK_ALLOWED_USER_IDS,\n  ...readEnv('CANVA_ALLOWED_USER_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst TEAM_ACCESS_CODE = readEnv('CANVA_TEAM_ACCESS_CODE', FALLBACK_TEAM_ACCESS_CODE).trim();\nconst PORTAL_SECRET = readEnv('PORTAL_N8N_SECRET', FALLBACK_PORTAL_SECRET).trim();\n\nconst req = $('Context Webhook').first().json || {};\nconst headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));\nconst query = req.query || {};\nconst body = req.body || {};\nconst keys = ($input.first().json && Array.isArray($input.first().json.keys)) ? $input.first().json.keys : [];\n\nfunction verifyJwt(token) {\n  const parts = String(token || '').split('.');\n  if (parts.length !== 3) throw new Error('Missing or malformed JWT token');\n  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());\n  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());\n  const jwk = keys.find(k => k.kid === header.kid);\n  if (!jwk) throw new Error('Unknown JWKS signing key');\n  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });\n  const ok = crypto.verify(\n    'RSA-SHA256',\n    Buffer.from(parts[0] + '.' + parts[1]),\n    key,\n    Buffer.from(parts[2], 'base64url'),\n  );\n  if (!ok) throw new Error('Invalid JWT signature');\n  if (payload.exp && payload.exp * 1000 < Date.now()) throw new Error('JWT expired');\n  return payload;\n}\n\nlet brandId = '';\nlet userId = '';\nlet authSource = '';\nlet portalAuthorized = false;\n\n// Path 1: Built-in Web Portal via shared X-Portal-Secret\nconst providedPortalSecret = headers['x-portal-secret'] || '';\nconst bearer = (headers.authorization || '').replace(/^Bearer\\s+/i, '').trim();\nif (providedPortalSecret) {\n  if (!PORTAL_SECRET && envBlocked) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 500,\n      error: 'env_blocked',\n      message: 'n8n blocks $env in Code nodes. Set N8N_BLOCK_ENV_ACCESS_IN_NODE=false in n8n Docker env OR paste PORTAL_N8N_SECRET into FALLBACK_PORTAL_SECRET in Verify Auth nodes.',\n    } }];\n  }\n  if (PORTAL_SECRET && providedPortalSecret === PORTAL_SECRET) {\n    portalAuthorized = true;\n    authSource = 'portal';\n  } else if (!bearer) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 401,\n      error: 'invalid_portal_secret',\n      message: PORTAL_SECRET ? 'Invalid X-Portal-Secret' : 'PORTAL_N8N_SECRET is not configured in n8n',\n    } }];\n  }\n}\n\nif (!portalAuthorized) {\n  // Path 2 & 3: Signed Canva User JWT (brandId, userId, or optional X-Team-Code for reviewers)\n  if (!bearer) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: 'Missing Authorization Bearer token or X-Portal-Secret' } }];\n  }\n  let user;\n  try {\n    user = verifyJwt(bearer);\n  } catch (err) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: err.message } }];\n  }\n  brandId = String(user.brandId || user.brand_id || '');\n  userId = String(user.userId || user.user_id || '');\n\n  const providedTeamCode = String(headers['x-team-code'] || query.teamCode || body.teamCode || '').trim();\n  const brandAllowed = Boolean(brandId && ALLOWED_BRAND_IDS.includes(brandId));\n  const userAllowed = Boolean(userId && ALLOWED_USER_IDS.includes(userId));\n  const teamCodeAllowed = Boolean(TEAM_ACCESS_CODE && providedTeamCode && providedTeamCode === TEAM_ACCESS_CODE);\n\n  if (!brandAllowed && !userAllowed && !teamCodeAllowed) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 403,\n      error: 'team_not_linked',\n      brandId,\n      userId,\n      message: 'This Canva team/brandId is not linked yet. Add CANVA_ALLOWED_BRAND_IDS in n8n or enter a Team Code.',\n    } }];\n  }\n  authSource = brandAllowed ? 'brand' : (userAllowed ? 'user' : 'team_code');\n}\n\nlet optionalDesignId = '';\nconst rawDesignToken = String(query.designToken || body.designToken || '').trim();\nif (rawDesignToken) {\n  try {\n    const d = verifyJwt(rawDesignToken);\n    if (!d.userId || !userId || d.userId === userId) {\n      optionalDesignId = String(d.designId || d.design_id || '');\n    }\n  } catch (e) {}\n}\n\nreturn [{ json: {\n  authorized: true,\n  authSource,\n  brandId,\n  userId,\n  ok: true,\n  designId: optionalDesignId,\n} }];"
+      },
+      "id": "ctx-auth",
+      "name": "Verify Auth Ctx",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        -1100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-ctx-if",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ctx-if",
+      "name": "Ctx Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        60,
+        -1100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.error || 'unauthorized', message: $json.message || 'Unauthorized', brandId: $json.brandId || '', userId: $json.userId || '' } }}",
+        "options": {
+          "responseCode": "={{ Number($json.statusCode) || 401 }}"
+        }
+      },
+      "id": "ctx-unauth",
+      "name": "Respond Auth Error Ctx",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        -960
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://www.googleapis.com/youtube/v3/liveBroadcasts",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "part",
+              "value": "snippet,status"
+            },
+            {
+              "name": "broadcastStatus",
+              "value": "all"
+            },
+            {
+              "name": "maxResults",
+              "value": "25"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ctx-yt",
+      "name": "Get Broadcasts Ctx",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        -1160
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_GOOGLE_OAUTH_CRED_ID",
+          "name": "Google OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return String($env.WT_API_BASE_URL || 'http://worshiptools-api:5000').replace(/\\/+$/, ''); } catch (e) { return 'http://worshiptools-api:5000'; } })() + '/api/worshiptools/cuelists' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "ctx-wt",
+      "name": "Get WT Services Ctx",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        -1160
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_YOUR_WT_API_BEARER_CRED_ID",
+          "name": "WorshipTools API Bearer Auth"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "=https://api.canva.com/rest/v1/designs/{{ $('Verify Auth Ctx').first().json.designId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "ctx-design",
+      "name": "Get Design Meta Ctx",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        -1160
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const auth = $('Verify Auth Ctx').first().json || {};\nlet ytItems = [];\ntry {\n  const yt = $('Get Broadcasts Ctx').first().json || {};\n  if (Array.isArray(yt.items)) ytItems = yt.items;\n} catch (e) {}\nconst streams = ytItems\n  .filter(b => b.status?.lifeCycleStatus !== 'complete')\n  .map(b => ({\n    id: b.id,\n    title: b.snippet?.title || b.id,\n    scheduledStartTime: b.snippet?.scheduledStartTime || '',\n  }));\nlet wt = {};\ntry { wt = $('Get WT Services Ctx').first().json || {}; } catch (e) {}\nconst services = Array.isArray(wt.services) ? wt.services : [];\nconst designMeta = $input.first().json || {};\nconst designTitle = String(designMeta.design?.title || '').trim();\nreturn [{ json: { ok: true, brandId: auth.brandId || '', userId: auth.userId || '', authSource: auth.authSource || '', designTitle, streams, services } }];"
+      },
+      "id": "ctx-build",
+      "name": "Build Context Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        -1160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "ctx-resp",
+      "name": "Respond Context",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1160,
+        -1160
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "canva-streams",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "str-wh",
+      "name": "Streams Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        -740
+      ],
+      "webhookId": "a1b2c3d4-2222-4000-8000-000000000002"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/apps/' + ($env.CANVA_APP_ID || 'AAHOGKgSIF8') + '/jwks'; } catch (e) { return 'https://api.canva.com/rest/v1/apps/AAHOGKgSIF8/jwks'; } })() }}",
+        "options": {}
+      },
+      "id": "str-jwks",
+      "name": "Get Canva Keys Streams",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        -740
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Editable fallback values (used if n8n blocks $env in Code nodes):\nconst FALLBACK_ALLOWED_BRAND_IDS = []; // e.g. ['YOUR_CANVA_TEAM_BRAND_ID=']\nconst FALLBACK_ALLOWED_USER_IDS = []; // optional fallback Canva userId list\nconst FALLBACK_TEAM_ACCESS_CODE = '';\nconst FALLBACK_PORTAL_SECRET = '';\n\nlet envBlocked = false;\nfunction readEnv(name, fallback = '') {\n  try {\n    if (typeof $env !== 'undefined' && $env && $env[name] !== undefined && $env[name] !== null) {\n      return String($env[name]);\n    }\n  } catch (e) {\n    envBlocked = true;\n  }\n  try {\n    if (typeof process !== 'undefined' && process.env && process.env[name] !== undefined) {\n      return String(process.env[name]);\n    }\n  } catch (e) {}\n  return fallback;\n}\n\nconst ALLOWED_BRAND_IDS = [\n  ...FALLBACK_ALLOWED_BRAND_IDS,\n  ...readEnv('CANVA_ALLOWED_BRAND_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst ALLOWED_USER_IDS = [\n  ...FALLBACK_ALLOWED_USER_IDS,\n  ...readEnv('CANVA_ALLOWED_USER_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst TEAM_ACCESS_CODE = readEnv('CANVA_TEAM_ACCESS_CODE', FALLBACK_TEAM_ACCESS_CODE).trim();\nconst PORTAL_SECRET = readEnv('PORTAL_N8N_SECRET', FALLBACK_PORTAL_SECRET).trim();\n\nconst req = $('Streams Webhook').first().json || {};\nconst headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));\nconst query = req.query || {};\nconst body = req.body || {};\nconst keys = ($input.first().json && Array.isArray($input.first().json.keys)) ? $input.first().json.keys : [];\n\nfunction verifyJwt(token) {\n  const parts = String(token || '').split('.');\n  if (parts.length !== 3) throw new Error('Missing or malformed JWT token');\n  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());\n  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());\n  const jwk = keys.find(k => k.kid === header.kid);\n  if (!jwk) throw new Error('Unknown JWKS signing key');\n  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });\n  const ok = crypto.verify(\n    'RSA-SHA256',\n    Buffer.from(parts[0] + '.' + parts[1]),\n    key,\n    Buffer.from(parts[2], 'base64url'),\n  );\n  if (!ok) throw new Error('Invalid JWT signature');\n  if (payload.exp && payload.exp * 1000 < Date.now()) throw new Error('JWT expired');\n  return payload;\n}\n\nlet brandId = '';\nlet userId = '';\nlet authSource = '';\nlet portalAuthorized = false;\n\n// Path 1: Built-in Web Portal via shared X-Portal-Secret\nconst providedPortalSecret = headers['x-portal-secret'] || '';\nconst bearer = (headers.authorization || '').replace(/^Bearer\\s+/i, '').trim();\nif (providedPortalSecret) {\n  if (!PORTAL_SECRET && envBlocked) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 500,\n      error: 'env_blocked',\n      message: 'n8n blocks $env in Code nodes. Set N8N_BLOCK_ENV_ACCESS_IN_NODE=false in n8n Docker env OR paste PORTAL_N8N_SECRET into FALLBACK_PORTAL_SECRET in Verify Auth nodes.',\n    } }];\n  }\n  if (PORTAL_SECRET && providedPortalSecret === PORTAL_SECRET) {\n    portalAuthorized = true;\n    authSource = 'portal';\n  } else if (!bearer) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 401,\n      error: 'invalid_portal_secret',\n      message: PORTAL_SECRET ? 'Invalid X-Portal-Secret' : 'PORTAL_N8N_SECRET is not configured in n8n',\n    } }];\n  }\n}\n\nif (!portalAuthorized) {\n  // Path 2 & 3: Signed Canva User JWT (brandId, userId, or optional X-Team-Code for reviewers)\n  if (!bearer) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: 'Missing Authorization Bearer token or X-Portal-Secret' } }];\n  }\n  let user;\n  try {\n    user = verifyJwt(bearer);\n  } catch (err) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: err.message } }];\n  }\n  brandId = String(user.brandId || user.brand_id || '');\n  userId = String(user.userId || user.user_id || '');\n\n  const providedTeamCode = String(headers['x-team-code'] || query.teamCode || body.teamCode || '').trim();\n  const brandAllowed = Boolean(brandId && ALLOWED_BRAND_IDS.includes(brandId));\n  const userAllowed = Boolean(userId && ALLOWED_USER_IDS.includes(userId));\n  const teamCodeAllowed = Boolean(TEAM_ACCESS_CODE && providedTeamCode && providedTeamCode === TEAM_ACCESS_CODE);\n\n  if (!brandAllowed && !userAllowed && !teamCodeAllowed) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 403,\n      error: 'team_not_linked',\n      brandId,\n      userId,\n      message: 'This Canva team/brandId is not linked yet. Add CANVA_ALLOWED_BRAND_IDS in n8n or enter a Team Code.',\n    } }];\n  }\n  authSource = brandAllowed ? 'brand' : (userAllowed ? 'user' : 'team_code');\n}\n\nreturn [{ json: {\n  authorized: true,\n  authSource,\n  brandId,\n  userId,\n  ok: true,\n} }];"
+      },
+      "id": "str-auth",
+      "name": "Verify Auth Streams",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        -740
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-str-if",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "str-if",
+      "name": "Streams Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        60,
+        -740
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.error || 'unauthorized', message: $json.message || 'Unauthorized', brandId: $json.brandId || '', userId: $json.userId || '' } }}",
+        "options": {
+          "responseCode": "={{ Number($json.statusCode) || 401 }}"
+        }
+      },
+      "id": "str-unauth",
+      "name": "Respond Auth Error Streams",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        -610
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://www.googleapis.com/youtube/v3/liveBroadcasts",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "part",
+              "value": "snippet,status"
+            },
+            {
+              "name": "broadcastStatus",
+              "value": "all"
+            },
+            {
+              "name": "maxResults",
+              "value": "25"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "str-yt",
+      "name": "Get Broadcasts Streams",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        -780
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_GOOGLE_OAUTH_CRED_ID",
+          "name": "Google OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.first().json.items || [];\nconst streams = items\n  .filter(b => b.status?.lifeCycleStatus !== 'complete')\n  .map(b => ({\n    id: b.id,\n    title: b.snippet?.title || b.id,\n    scheduledStartTime: b.snippet?.scheduledStartTime || '',\n  }));\nreturn [{ json: { streams } }];"
+      },
+      "id": "str-map",
+      "name": "Map Streams",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        -780
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.streams }}",
+        "options": {}
+      },
+      "id": "str-resp",
+      "name": "Respond Streams",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        -780
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "canva-designs",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "des-wh",
+      "name": "Designs Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        -400
+      ],
+      "webhookId": "b2c3d4e5-0003-4000-8000-000000000003"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/apps/' + ($env.CANVA_APP_ID || 'AAHOGKgSIF8') + '/jwks'; } catch (e) { return 'https://api.canva.com/rest/v1/apps/AAHOGKgSIF8/jwks'; } })() }}",
+        "options": {}
+      },
+      "id": "des-jwks",
+      "name": "Get Canva Keys Designs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        -400
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Editable fallback values (used if n8n blocks $env in Code nodes):\nconst FALLBACK_ALLOWED_BRAND_IDS = []; // e.g. ['YOUR_CANVA_TEAM_BRAND_ID=']\nconst FALLBACK_ALLOWED_USER_IDS = []; // optional fallback Canva userId list\nconst FALLBACK_TEAM_ACCESS_CODE = '';\nconst FALLBACK_PORTAL_SECRET = '';\n\nlet envBlocked = false;\nfunction readEnv(name, fallback = '') {\n  try {\n    if (typeof $env !== 'undefined' && $env && $env[name] !== undefined && $env[name] !== null) {\n      return String($env[name]);\n    }\n  } catch (e) {\n    envBlocked = true;\n  }\n  try {\n    if (typeof process !== 'undefined' && process.env && process.env[name] !== undefined) {\n      return String(process.env[name]);\n    }\n  } catch (e) {}\n  return fallback;\n}\n\nconst ALLOWED_BRAND_IDS = [\n  ...FALLBACK_ALLOWED_BRAND_IDS,\n  ...readEnv('CANVA_ALLOWED_BRAND_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst ALLOWED_USER_IDS = [\n  ...FALLBACK_ALLOWED_USER_IDS,\n  ...readEnv('CANVA_ALLOWED_USER_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst TEAM_ACCESS_CODE = readEnv('CANVA_TEAM_ACCESS_CODE', FALLBACK_TEAM_ACCESS_CODE).trim();\nconst PORTAL_SECRET = readEnv('PORTAL_N8N_SECRET', FALLBACK_PORTAL_SECRET).trim();\n\nconst req = $('Designs Webhook').first().json || {};\nconst headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));\nconst query = req.query || {};\nconst body = req.body || {};\nconst keys = ($input.first().json && Array.isArray($input.first().json.keys)) ? $input.first().json.keys : [];\n\nfunction verifyJwt(token) {\n  const parts = String(token || '').split('.');\n  if (parts.length !== 3) throw new Error('Missing or malformed JWT token');\n  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());\n  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());\n  const jwk = keys.find(k => k.kid === header.kid);\n  if (!jwk) throw new Error('Unknown JWKS signing key');\n  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });\n  const ok = crypto.verify(\n    'RSA-SHA256',\n    Buffer.from(parts[0] + '.' + parts[1]),\n    key,\n    Buffer.from(parts[2], 'base64url'),\n  );\n  if (!ok) throw new Error('Invalid JWT signature');\n  if (payload.exp && payload.exp * 1000 < Date.now()) throw new Error('JWT expired');\n  return payload;\n}\n\nlet brandId = '';\nlet userId = '';\nlet authSource = '';\nlet portalAuthorized = false;\n\n// Path 1: Built-in Web Portal via shared X-Portal-Secret\nconst providedPortalSecret = headers['x-portal-secret'] || '';\nconst bearer = (headers.authorization || '').replace(/^Bearer\\s+/i, '').trim();\nif (providedPortalSecret) {\n  if (!PORTAL_SECRET && envBlocked) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 500,\n      error: 'env_blocked',\n      message: 'n8n blocks $env in Code nodes. Set N8N_BLOCK_ENV_ACCESS_IN_NODE=false in n8n Docker env OR paste PORTAL_N8N_SECRET into FALLBACK_PORTAL_SECRET in Verify Auth nodes.',\n    } }];\n  }\n  if (PORTAL_SECRET && providedPortalSecret === PORTAL_SECRET) {\n    portalAuthorized = true;\n    authSource = 'portal';\n  } else if (!bearer) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 401,\n      error: 'invalid_portal_secret',\n      message: PORTAL_SECRET ? 'Invalid X-Portal-Secret' : 'PORTAL_N8N_SECRET is not configured in n8n',\n    } }];\n  }\n}\n\nif (!portalAuthorized) {\n  // Path 2 & 3: Signed Canva User JWT (brandId, userId, or optional X-Team-Code for reviewers)\n  if (!bearer) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: 'Missing Authorization Bearer token or X-Portal-Secret' } }];\n  }\n  let user;\n  try {\n    user = verifyJwt(bearer);\n  } catch (err) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: err.message } }];\n  }\n  brandId = String(user.brandId || user.brand_id || '');\n  userId = String(user.userId || user.user_id || '');\n\n  const providedTeamCode = String(headers['x-team-code'] || query.teamCode || body.teamCode || '').trim();\n  const brandAllowed = Boolean(brandId && ALLOWED_BRAND_IDS.includes(brandId));\n  const userAllowed = Boolean(userId && ALLOWED_USER_IDS.includes(userId));\n  const teamCodeAllowed = Boolean(TEAM_ACCESS_CODE && providedTeamCode && providedTeamCode === TEAM_ACCESS_CODE);\n\n  if (!brandAllowed && !userAllowed && !teamCodeAllowed) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 403,\n      error: 'team_not_linked',\n      brandId,\n      userId,\n      message: 'This Canva team/brandId is not linked yet. Add CANVA_ALLOWED_BRAND_IDS in n8n or enter a Team Code.',\n    } }];\n  }\n  authSource = brandAllowed ? 'brand' : (userAllowed ? 'user' : 'team_code');\n}\n\nreturn [{ json: {\n  authorized: true,\n  authSource,\n  brandId,\n  userId,\n  ok: true,\n} }];"
+      },
+      "id": "des-auth",
+      "name": "Verify Auth Designs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-des-if",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "des-if",
+      "name": "Designs Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        60,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.error || 'unauthorized', message: $json.message || 'Unauthorized', brandId: $json.brandId || '', userId: $json.userId || '' } }}",
+        "options": {
+          "responseCode": "={{ Number($json.statusCode) || 401 }}"
+        }
+      },
+      "id": "des-unauth",
+      "name": "Respond Auth Error Designs",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        -270
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/folders/' + ($env.CANVA_FOLDER_1_ID || 'REPLACE_WITH_CANVA_FOLDER_1_ID') + '/items'; } catch (e) { return 'https://api.canva.com/rest/v1/folders/REPLACE_WITH_CANVA_FOLDER_1_ID/items'; } })() }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "item_types",
+              "value": "design"
+            },
+            {
+              "name": "sort_by",
+              "value": "modified_descending"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "des-hjn",
+      "name": "Fetch Folder Special Service",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        -440
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/folders/' + ($env.CANVA_FOLDER_2_ID || 'REPLACE_WITH_CANVA_FOLDER_2_ID') + '/items'; } catch (e) { return 'https://api.canva.com/rest/v1/folders/REPLACE_WITH_CANVA_FOLDER_2_ID/items'; } })() }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "item_types",
+              "value": "design"
+            },
+            {
+              "name": "sort_by",
+              "value": "modified_descending"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "des-gd",
+      "name": "Fetch Folder Sunday Service",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        -440
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "function mapItems(resp, folderName) {\n  const items = (resp && Array.isArray(resp.items)) ? resp.items : [];\n  return items\n    .filter(item => item && (item.type === 'design' || item.design))\n    .map(item => {\n      const d = item.design || item;\n      return {\n        id: d.id || '',\n        title: d.title || d.id || 'Untitled',\n        folder: folderName,\n        thumbnailUrl: d.thumbnail?.url || '',\n        url: d.urls?.edit_url || d.urls?.view_url || '',\n        updatedAt: d.updated_at || d.created_at || 0,\n      };\n    })\n    .filter(d => Boolean(d.id));\n}\nlet hjn = {};\ntry { hjn = $('Fetch Folder Special Service').first().json || {}; } catch (e) {}\nconst gd = $input.first().json || {};\nconst seen = new Set();\nconst designs = [...mapItems(hjn, 'Special Service'), ...mapItems(gd, 'Sunday Service')]\n  .filter(d => { if (seen.has(d.id)) return false; seen.add(d.id); return true; })\n  .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));\nreturn [{ json: { ok: true, designs } }];"
+      },
+      "id": "des-merge",
+      "name": "Merge Canva Designs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        -440
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "des-resp",
+      "name": "Respond Designs",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        940,
+        -440
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "canva-thumbnail",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "thm-wh",
+      "name": "Thumbnail Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        -40
+      ],
+      "webhookId": "a1b2c3d4-1111-4000-8000-000000000001"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/apps/' + ($env.CANVA_APP_ID || 'AAHOGKgSIF8') + '/jwks'; } catch (e) { return 'https://api.canva.com/rest/v1/apps/AAHOGKgSIF8/jwks'; } })() }}",
+        "options": {}
+      },
+      "id": "thm-jwks",
+      "name": "Get Canva Keys Thumb",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        -40
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Editable fallback values (used if n8n blocks $env in Code nodes):\nconst FALLBACK_ALLOWED_BRAND_IDS = []; // e.g. ['YOUR_CANVA_TEAM_BRAND_ID=']\nconst FALLBACK_ALLOWED_USER_IDS = []; // optional fallback Canva userId list\nconst FALLBACK_TEAM_ACCESS_CODE = '';\nconst FALLBACK_PORTAL_SECRET = '';\n\nlet envBlocked = false;\nfunction readEnv(name, fallback = '') {\n  try {\n    if (typeof $env !== 'undefined' && $env && $env[name] !== undefined && $env[name] !== null) {\n      return String($env[name]);\n    }\n  } catch (e) {\n    envBlocked = true;\n  }\n  try {\n    if (typeof process !== 'undefined' && process.env && process.env[name] !== undefined) {\n      return String(process.env[name]);\n    }\n  } catch (e) {}\n  return fallback;\n}\n\nconst ALLOWED_BRAND_IDS = [\n  ...FALLBACK_ALLOWED_BRAND_IDS,\n  ...readEnv('CANVA_ALLOWED_BRAND_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst ALLOWED_USER_IDS = [\n  ...FALLBACK_ALLOWED_USER_IDS,\n  ...readEnv('CANVA_ALLOWED_USER_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst TEAM_ACCESS_CODE = readEnv('CANVA_TEAM_ACCESS_CODE', FALLBACK_TEAM_ACCESS_CODE).trim();\nconst PORTAL_SECRET = readEnv('PORTAL_N8N_SECRET', FALLBACK_PORTAL_SECRET).trim();\n\nconst req = $('Thumbnail Webhook').first().json || {};\nconst headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));\nconst query = req.query || {};\nconst body = req.body || {};\nconst keys = ($input.first().json && Array.isArray($input.first().json.keys)) ? $input.first().json.keys : [];\n\nfunction verifyJwt(token) {\n  const parts = String(token || '').split('.');\n  if (parts.length !== 3) throw new Error('Missing or malformed JWT token');\n  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());\n  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());\n  const jwk = keys.find(k => k.kid === header.kid);\n  if (!jwk) throw new Error('Unknown JWKS signing key');\n  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });\n  const ok = crypto.verify(\n    'RSA-SHA256',\n    Buffer.from(parts[0] + '.' + parts[1]),\n    key,\n    Buffer.from(parts[2], 'base64url'),\n  );\n  if (!ok) throw new Error('Invalid JWT signature');\n  if (payload.exp && payload.exp * 1000 < Date.now()) throw new Error('JWT expired');\n  return payload;\n}\n\nlet brandId = '';\nlet userId = '';\nlet authSource = '';\nlet portalAuthorized = false;\n\n// Path 1: Built-in Web Portal via shared X-Portal-Secret\nconst providedPortalSecret = headers['x-portal-secret'] || '';\nconst bearer = (headers.authorization || '').replace(/^Bearer\\s+/i, '').trim();\nif (providedPortalSecret) {\n  if (!PORTAL_SECRET && envBlocked) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 500,\n      error: 'env_blocked',\n      message: 'n8n blocks $env in Code nodes. Set N8N_BLOCK_ENV_ACCESS_IN_NODE=false in n8n Docker env OR paste PORTAL_N8N_SECRET into FALLBACK_PORTAL_SECRET in Verify Auth nodes.',\n    } }];\n  }\n  if (PORTAL_SECRET && providedPortalSecret === PORTAL_SECRET) {\n    portalAuthorized = true;\n    authSource = 'portal';\n  } else if (!bearer) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 401,\n      error: 'invalid_portal_secret',\n      message: PORTAL_SECRET ? 'Invalid X-Portal-Secret' : 'PORTAL_N8N_SECRET is not configured in n8n',\n    } }];\n  }\n}\n\nif (!portalAuthorized) {\n  // Path 2 & 3: Signed Canva User JWT (brandId, userId, or optional X-Team-Code for reviewers)\n  if (!bearer) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: 'Missing Authorization Bearer token or X-Portal-Secret' } }];\n  }\n  let user;\n  try {\n    user = verifyJwt(bearer);\n  } catch (err) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: err.message } }];\n  }\n  brandId = String(user.brandId || user.brand_id || '');\n  userId = String(user.userId || user.user_id || '');\n\n  const providedTeamCode = String(headers['x-team-code'] || query.teamCode || body.teamCode || '').trim();\n  const brandAllowed = Boolean(brandId && ALLOWED_BRAND_IDS.includes(brandId));\n  const userAllowed = Boolean(userId && ALLOWED_USER_IDS.includes(userId));\n  const teamCodeAllowed = Boolean(TEAM_ACCESS_CODE && providedTeamCode && providedTeamCode === TEAM_ACCESS_CODE);\n\n  if (!brandAllowed && !userAllowed && !teamCodeAllowed) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 403,\n      error: 'team_not_linked',\n      brandId,\n      userId,\n      message: 'This Canva team/brandId is not linked yet. Add CANVA_ALLOWED_BRAND_IDS in n8n or enter a Team Code.',\n    } }];\n  }\n  authSource = brandAllowed ? 'brand' : (userAllowed ? 'user' : 'team_code');\n}\n\nlet designId = '';\nif (portalAuthorized) {\n  designId = String(body.designId || body.design_id || '').trim();\n  if (!designId) {\n    return [{ json: { authorized: false, statusCode: 400, error: 'missing_design_id', message: 'Missing designId' } }];\n  }\n} else {\n  if (body.designToken) {\n    let design;\n    try {\n      design = verifyJwt(body.designToken);\n    } catch (err) {\n      return [{ json: { authorized: false, statusCode: 401, error: 'invalid_design_token', brandId, userId, message: err.message } }];\n    }\n    designId = design.designId || design.design_id || '';\n    if (design.userId && userId && design.userId !== userId) {\n      return [{ json: { authorized: false, statusCode: 403, error: 'design_user_mismatch', brandId, userId, message: 'Design token belongs to another user' } }];\n    }\n  } else if (body.designId) {\n    designId = String(body.designId).trim();\n  }\n  if (!designId) {\n    return [{ json: { authorized: false, statusCode: 400, error: 'missing_design_id', brandId, userId, message: 'Missing designToken or designId' } }];\n  }\n}\n\nreturn [{ json: {\n  authorized: true,\n  authSource,\n  brandId,\n  userId,\n  designId,\n  videoId: String(body.videoId || '').trim(),\n  page: Number(body.page) || 1,\n} }];"
+      },
+      "id": "thm-auth",
+      "name": "Verify Auth Thumb",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-thm-if",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "thm-if",
+      "name": "Thumb Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        60,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.error || 'unauthorized', message: $json.message || 'Unauthorized', brandId: $json.brandId || '', userId: $json.userId || '' } }}",
+        "options": {
+          "responseCode": "={{ Number($json.statusCode) || 401 }}"
+        }
+      },
+      "id": "thm-unauth",
+      "name": "Respond Auth Error Thumb",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        90
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "export",
+        "designId": "={{ $json.designId }}",
+        "format": "jpg",
+        "jpgQuality": 100,
+        "pages": "={{ String($json.page) }}"
+      },
+      "type": "@canva/n8n-nodes-canva.canva",
+      "typeVersion": 1,
+      "position": [
+        280,
+        -80
+      ],
+      "id": "thm-export",
+      "name": "Canva Export Thumb",
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.job.urls[0] }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      },
+      "id": "thm-dl",
+      "name": "Download Thumb",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={{ $('Verify Auth Thumb').first().json.videoId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "youTubeOAuth2Api",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "thm-yt",
+      "name": "Set YouTube Thumbnail",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        -80
+      ],
+      "credentials": {
+        "youTubeOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_YOUTUBE_OAUTH_CRED_ID",
+          "name": "YouTube OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, videoId: $('Verify Auth Thumb').first().json.videoId } }}",
+        "options": {}
+      },
+      "id": "thm-resp",
+      "name": "Respond Thumb OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        940,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "canva-download",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "dl-wh",
+      "name": "Download Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        380
+      ],
+      "webhookId": "332cac09-ad9c-4f74-b2e5-da7edcc79f0a"
+    },
+    {
+      "parameters": {
+        "url": "={{ (() => { try { return 'https://api.canva.com/rest/v1/apps/' + ($env.CANVA_APP_ID || 'AAHOGKgSIF8') + '/jwks'; } catch (e) { return 'https://api.canva.com/rest/v1/apps/AAHOGKgSIF8/jwks'; } })() }}",
+        "options": {}
+      },
+      "id": "dl-jwks",
+      "name": "Get Canva Keys Dl",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        380
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Editable fallback values (used if n8n blocks $env in Code nodes):\nconst FALLBACK_ALLOWED_BRAND_IDS = []; // e.g. ['YOUR_CANVA_TEAM_BRAND_ID=']\nconst FALLBACK_ALLOWED_USER_IDS = []; // optional fallback Canva userId list\nconst FALLBACK_TEAM_ACCESS_CODE = '';\nconst FALLBACK_PORTAL_SECRET = '';\n\nlet envBlocked = false;\nfunction readEnv(name, fallback = '') {\n  try {\n    if (typeof $env !== 'undefined' && $env && $env[name] !== undefined && $env[name] !== null) {\n      return String($env[name]);\n    }\n  } catch (e) {\n    envBlocked = true;\n  }\n  try {\n    if (typeof process !== 'undefined' && process.env && process.env[name] !== undefined) {\n      return String(process.env[name]);\n    }\n  } catch (e) {}\n  return fallback;\n}\n\nconst ALLOWED_BRAND_IDS = [\n  ...FALLBACK_ALLOWED_BRAND_IDS,\n  ...readEnv('CANVA_ALLOWED_BRAND_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst ALLOWED_USER_IDS = [\n  ...FALLBACK_ALLOWED_USER_IDS,\n  ...readEnv('CANVA_ALLOWED_USER_IDS', '').split(',').map(s => s.trim()).filter(Boolean),\n];\nconst TEAM_ACCESS_CODE = readEnv('CANVA_TEAM_ACCESS_CODE', FALLBACK_TEAM_ACCESS_CODE).trim();\nconst PORTAL_SECRET = readEnv('PORTAL_N8N_SECRET', FALLBACK_PORTAL_SECRET).trim();\n\nconst req = $('Download Webhook').first().json || {};\nconst headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));\nconst query = req.query || {};\nconst body = req.body || {};\nconst keys = ($input.first().json && Array.isArray($input.first().json.keys)) ? $input.first().json.keys : [];\n\nfunction verifyJwt(token) {\n  const parts = String(token || '').split('.');\n  if (parts.length !== 3) throw new Error('Missing or malformed JWT token');\n  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());\n  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());\n  const jwk = keys.find(k => k.kid === header.kid);\n  if (!jwk) throw new Error('Unknown JWKS signing key');\n  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });\n  const ok = crypto.verify(\n    'RSA-SHA256',\n    Buffer.from(parts[0] + '.' + parts[1]),\n    key,\n    Buffer.from(parts[2], 'base64url'),\n  );\n  if (!ok) throw new Error('Invalid JWT signature');\n  if (payload.exp && payload.exp * 1000 < Date.now()) throw new Error('JWT expired');\n  return payload;\n}\n\nlet brandId = '';\nlet userId = '';\nlet authSource = '';\nlet portalAuthorized = false;\n\n// Path 1: Built-in Web Portal via shared X-Portal-Secret\nconst providedPortalSecret = headers['x-portal-secret'] || '';\nconst bearer = (headers.authorization || '').replace(/^Bearer\\s+/i, '').trim();\nif (providedPortalSecret) {\n  if (!PORTAL_SECRET && envBlocked) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 500,\n      error: 'env_blocked',\n      message: 'n8n blocks $env in Code nodes. Set N8N_BLOCK_ENV_ACCESS_IN_NODE=false in n8n Docker env OR paste PORTAL_N8N_SECRET into FALLBACK_PORTAL_SECRET in Verify Auth nodes.',\n    } }];\n  }\n  if (PORTAL_SECRET && providedPortalSecret === PORTAL_SECRET) {\n    portalAuthorized = true;\n    authSource = 'portal';\n  } else if (!bearer) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 401,\n      error: 'invalid_portal_secret',\n      message: PORTAL_SECRET ? 'Invalid X-Portal-Secret' : 'PORTAL_N8N_SECRET is not configured in n8n',\n    } }];\n  }\n}\n\nif (!portalAuthorized) {\n  // Path 2 & 3: Signed Canva User JWT (brandId, userId, or optional X-Team-Code for reviewers)\n  if (!bearer) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: 'Missing Authorization Bearer token or X-Portal-Secret' } }];\n  }\n  let user;\n  try {\n    user = verifyJwt(bearer);\n  } catch (err) {\n    return [{ json: { authorized: false, statusCode: 401, error: 'unauthorized', message: err.message } }];\n  }\n  brandId = String(user.brandId || user.brand_id || '');\n  userId = String(user.userId || user.user_id || '');\n\n  const providedTeamCode = String(headers['x-team-code'] || query.teamCode || body.teamCode || '').trim();\n  const brandAllowed = Boolean(brandId && ALLOWED_BRAND_IDS.includes(brandId));\n  const userAllowed = Boolean(userId && ALLOWED_USER_IDS.includes(userId));\n  const teamCodeAllowed = Boolean(TEAM_ACCESS_CODE && providedTeamCode && providedTeamCode === TEAM_ACCESS_CODE);\n\n  if (!brandAllowed && !userAllowed && !teamCodeAllowed) {\n    return [{ json: {\n      authorized: false,\n      statusCode: 403,\n      error: 'team_not_linked',\n      brandId,\n      userId,\n      message: 'This Canva team/brandId is not linked yet. Add CANVA_ALLOWED_BRAND_IDS in n8n or enter a Team Code.',\n    } }];\n  }\n  authSource = brandAllowed ? 'brand' : (userAllowed ? 'user' : 'team_code');\n}\n\nlet designId = '';\nif (portalAuthorized) {\n  designId = String(body.designId || body.design_id || '').trim();\n  if (!designId) {\n    return [{ json: { authorized: false, statusCode: 400, error: 'missing_design_id', message: 'Missing designId' } }];\n  }\n} else {\n  if (body.designToken) {\n    let design;\n    try {\n      design = verifyJwt(body.designToken);\n    } catch (err) {\n      return [{ json: { authorized: false, statusCode: 401, error: 'invalid_design_token', brandId, userId, message: err.message } }];\n    }\n    designId = design.designId || design.design_id || '';\n    if (design.userId && userId && design.userId !== userId) {\n      return [{ json: { authorized: false, statusCode: 403, error: 'design_user_mismatch', brandId, userId, message: 'Design token belongs to another user' } }];\n    }\n  } else if (body.designId) {\n    designId = String(body.designId).trim();\n  }\n  if (!designId) {\n    return [{ json: { authorized: false, statusCode: 400, error: 'missing_design_id', brandId, userId, message: 'Missing designToken or designId' } }];\n  }\n}\n\nreturn [{ json: {\n  authorized: true,\n  authSource,\n  brandId,\n  userId,\n  designId,\n  title: String(body.title || '').trim(),\n  serviceId: String(body.service_id || body.serviceId || '').trim() || null,\n  overwrite: body.overwrite !== false,\n  applyToCuelist: (body.apply_to_cuelist ?? body.applyToCuelist) !== false,\n  autoAdvanceSeconds: Number.isFinite(Number(body.auto_advance_seconds ?? body.autoAdvanceSeconds)) ? Math.max(0, Number(body.auto_advance_seconds ?? body.autoAdvanceSeconds)) : 8,\n  autoAdvanceLoop: (body.auto_advance_loop ?? body.autoAdvanceLoop) !== false,\n  setSongBackground: (body.set_song_background ?? body.setSongBackground) !== false,\n  publishThumbnail: Boolean(body.publishThumbnail || body.publish_thumbnail) && Boolean(String(body.videoId || body.video_id || '').trim()),\n  videoId: String(body.videoId || body.video_id || '').trim() || null,\n  thumbnailPage: Number(body.thumbnailPage || body.thumbnail_page) || 1,\n} }];"
+      },
+      "id": "dl-auth",
+      "name": "Verify Auth Dl",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-dl-if",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "dl-if",
+      "name": "Dl Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        60,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.error || 'unauthorized', message: $json.message || 'Unauthorized', brandId: $json.brandId || '', userId: $json.userId || '' } }}",
+        "options": {
+          "responseCode": "={{ Number($json.statusCode) || 401 }}"
+        }
+      },
+      "id": "dl-unauth",
+      "name": "Respond Auth Error Dl",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.canva.com/rest/v1/designs/{{ $json.designId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "dl-design",
+      "name": "Get Design Meta Dl",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        180,
+        340
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.canva.com/rest/v1/exports",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ design_id: $('Verify Auth Dl').first().json.designId, format: { type: 'png', export_quality: 'pro', lossless: true } }) }}",
+        "options": {}
+      },
+      "id": "dl-png-create",
+      "name": "Create PNG Export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        380,
+        340
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 3
+      },
+      "id": "dl-png-wait",
+      "name": "Wait PNG Export",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        340
+      ],
+      "webhookId": "7f409d4f-4cef-4949-95a0-87cc0997ac3d"
+    },
+    {
+      "parameters": {
+        "url": "=https://api.canva.com/rest/v1/exports/{{ $json.job.id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "options": {}
+      },
+      "id": "dl-png-get",
+      "name": "Get PNG Export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        340
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-dl-png-if",
+              "leftValue": "={{ $json.job.status }}",
+              "rightValue": "in_progress",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "dl-png-if",
+      "name": "PNG Export Pending?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $input.first().json.job || {};\nif (job.status !== 'success') throw new Error('Canva PNG export failed: ' + (job.error?.message || job.status));\nconst urls = Array.isArray(job.urls) ? job.urls : [];\nconst total = urls.length;\nconst FIRST = 3;\nconst verified = $('Verify Auth Dl').first().json;\nlet fallbackTitle = '';\ntry { fallbackTitle = String($('Get Design Meta Dl').first().json?.design?.title || '').trim(); } catch (e) {}\nconst rawTitle = verified.title || fallbackTitle || 'Design';\nconst title = rawTitle.replace(/[\\\\/:*?\"<>|]/g, '').replace(/\\s+/g, ' ').trim() || 'Design';\nconst SUFFIXES = ['Title', 'Predigt', 'Clear'];\nconst singles = urls.slice(0, FIRST).map((url, i) => ({ name: SUFFIXES[i] + '_' + title + '.png', url }));\nconst restPagesArray = [];\nfor (let p = FIRST + 1; p <= total; p++) restPagesArray.push(p);\nreturn [{ json: { designId: verified.designId, title, total, singles, hasRest: restPagesArray.length > 0, restPagesArray } }];"
+      },
+      "id": "dl-plan",
+      "name": "Plan Export",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1080,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-rest",
+              "leftValue": "={{ $json.hasRest }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "dl-has-rest",
+      "name": "Has Rest?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1280,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.canva.com/rest/v1/exports",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ design_id: $json.designId, format: { type: 'pdf', export_quality: 'pro', pages: $json.restPagesArray } }) }}",
+        "options": {}
+      },
+      "id": "dl-pdf-create",
+      "name": "Create PDF Export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        200
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 3
+      },
+      "id": "dl-pdf-wait",
+      "name": "Wait PDF Export",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        200
+      ],
+      "webhookId": "b2c3d4e5-0005-4000-8000-000000000005"
+    },
+    {
+      "parameters": {
+        "url": "=https://api.canva.com/rest/v1/exports/{{ $json.job.id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "options": {}
+      },
+      "id": "dl-pdf-get",
+      "name": "Get PDF Export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1880,
+        200
+      ],
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-dl-pdf-if",
+              "leftValue": "={{ $json.job.status }}",
+              "rightValue": "in_progress",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "dl-pdf-if",
+      "name": "PDF Export Pending?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2080,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const plan = $('Plan Export').first().json;\nconst v = $('Verify Auth Dl').first().json;\nconst files = [...plan.singles];\nif (plan.hasRest) {\n  const pdfJob = $('Get PDF Export').first().json.job || {};\n  if (pdfJob.status !== 'success') throw new Error('Canva PDF export failed: ' + (pdfJob.error?.message || pdfJob.status));\n  const pdfUrl = Array.isArray(pdfJob.urls) ? pdfJob.urls[0] : null;\n  if (pdfUrl) files.push({ name: 'Werbung_' + plan.title + '.pdf', url: pdfUrl });\n}\nreturn [{ json: {\n  title: plan.title,\n  files,\n  service_id: v.serviceId,\n  overwrite: v.overwrite,\n  apply_to_cuelist: v.applyToCuelist,\n  auto_advance_seconds: v.autoAdvanceSeconds,\n  auto_advance_loop: v.autoAdvanceLoop,\n  set_song_background: v.setSongBackground,\n} }];"
+      },
+      "id": "dl-prep",
+      "name": "Prepare Upload Files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2280,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ (() => { try { return String($env.WT_API_BASE_URL || 'http://worshiptools-api:5000').replace(/\\/+$/, ''); } catch (e) { return 'http://worshiptools-api:5000'; } })() + '/api/upload-urls' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "dl-upload",
+      "name": "Upload to WorshipTools",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2480,
+        340
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_YOUR_WT_API_BEARER_CRED_ID",
+          "name": "WorshipTools API Bearer Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-pub-thumb",
+              "leftValue": "={{ $('Verify Auth Dl').first().json.publishThumbnail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "dl-should-thumb",
+      "name": "Should Publish Thumbnail?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2680,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: $json.success !== false, count: $json.count, uploaded: $json.uploaded, cuelist: $json.cuelist || null, cuelist_error: $json.cuelist_error || null, default_background: $json.default_background || null, default_background_error: $json.default_background_error || null, thumbnail_ok: null } }}",
+        "options": {}
+      },
+      "id": "dl-resp-wt",
+      "name": "Respond Files",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2900,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "export",
+        "designId": "={{ $('Verify Auth Dl').first().json.designId }}",
+        "format": "jpg",
+        "jpgQuality": 100,
+        "pages": "={{ String($('Verify Auth Dl').first().json.thumbnailPage || 1) }}"
+      },
+      "type": "@canva/n8n-nodes-canva.canva",
+      "typeVersion": 1,
+      "position": [
+        2900,
+        220
+      ],
+      "id": "dl-thumb-export",
+      "name": "Canva Export Dl Thumb",
+      "credentials": {
+        "canvaOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_CANVA_OAUTH_CRED_ID",
+          "name": "Canva OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.job?.urls?.[0] || '' }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      },
+      "id": "dl-thumb-dl",
+      "name": "Download Dl Thumb",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3100,
+        220
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={{ $('Verify Auth Dl').first().json.videoId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "youTubeOAuth2Api",
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {}
+      },
+      "id": "dl-thumb-yt",
+      "name": "Set YouTube Thumb Dl",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3300,
+        220
+      ],
+      "credentials": {
+        "youTubeOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_YOUTUBE_OAUTH_CRED_ID",
+          "name": "YouTube OAuth2 Account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const wt = $('Upload to WorshipTools').first().json || {};\nconst yt = $input.first().json || {};\nconst thumbErr = yt.error ? (typeof yt.error === 'string' ? yt.error : (yt.error.message || JSON.stringify(yt.error))) : null;\nreturn [{ json: {\n  ok: wt.success !== false,\n  count: wt.count || 0,\n  uploaded: wt.uploaded || [],\n  cuelist: wt.cuelist || null,\n  cuelist_error: wt.cuelist_error || null,\n  default_background: wt.default_background || null,\n  default_background_error: wt.default_background_error || null,\n  thumbnail_ok: !thumbErr,\n  thumbnail_error: thumbErr,\n} }];"
+      },
+      "id": "dl-combine",
+      "name": "Build Combined Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3500,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "dl-resp-combined",
+      "name": "Respond Combined",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3700,
+        220
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Context Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Canva Keys Ctx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Canva Keys Ctx": {
+      "main": [
+        [
+          {
+            "node": "Verify Auth Ctx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Auth Ctx": {
+      "main": [
+        [
+          {
+            "node": "Ctx Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ctx Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Get Broadcasts Ctx",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Auth Error Ctx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Broadcasts Ctx": {
+      "main": [
+        [
+          {
+            "node": "Get WT Services Ctx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get WT Services Ctx": {
+      "main": [
+        [
+          {
+            "node": "Get Design Meta Ctx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Design Meta Ctx": {
+      "main": [
+        [
+          {
+            "node": "Build Context Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Context Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Streams Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Canva Keys Streams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Canva Keys Streams": {
+      "main": [
+        [
+          {
+            "node": "Verify Auth Streams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Auth Streams": {
+      "main": [
+        [
+          {
+            "node": "Streams Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Streams Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Get Broadcasts Streams",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Auth Error Streams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Broadcasts Streams": {
+      "main": [
+        [
+          {
+            "node": "Map Streams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Streams": {
+      "main": [
+        [
+          {
+            "node": "Respond Streams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Designs Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Canva Keys Designs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Canva Keys Designs": {
+      "main": [
+        [
+          {
+            "node": "Verify Auth Designs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Auth Designs": {
+      "main": [
+        [
+          {
+            "node": "Designs Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Designs Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Folder Special Service",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Auth Error Designs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Folder Special Service": {
+      "main": [
+        [
+          {
+            "node": "Fetch Folder Sunday Service",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Folder Sunday Service": {
+      "main": [
+        [
+          {
+            "node": "Merge Canva Designs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Canva Designs": {
+      "main": [
+        [
+          {
+            "node": "Respond Designs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Thumbnail Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Canva Keys Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Canva Keys Thumb": {
+      "main": [
+        [
+          {
+            "node": "Verify Auth Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Auth Thumb": {
+      "main": [
+        [
+          {
+            "node": "Thumb Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Thumb Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Canva Export Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Auth Error Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Canva Export Thumb": {
+      "main": [
+        [
+          {
+            "node": "Download Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Thumb": {
+      "main": [
+        [
+          {
+            "node": "Set YouTube Thumbnail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set YouTube Thumbnail": {
+      "main": [
+        [
+          {
+            "node": "Respond Thumb OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Canva Keys Dl",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Canva Keys Dl": {
+      "main": [
+        [
+          {
+            "node": "Verify Auth Dl",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Auth Dl": {
+      "main": [
+        [
+          {
+            "node": "Dl Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dl Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Get Design Meta Dl",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Auth Error Dl",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Design Meta Dl": {
+      "main": [
+        [
+          {
+            "node": "Create PNG Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create PNG Export": {
+      "main": [
+        [
+          {
+            "node": "Wait PNG Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait PNG Export": {
+      "main": [
+        [
+          {
+            "node": "Get PNG Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get PNG Export": {
+      "main": [
+        [
+          {
+            "node": "PNG Export Pending?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PNG Export Pending?": {
+      "main": [
+        [
+          {
+            "node": "Wait PNG Export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Plan Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Export": {
+      "main": [
+        [
+          {
+            "node": "Has Rest?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Rest?": {
+      "main": [
+        [
+          {
+            "node": "Create PDF Export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Upload Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create PDF Export": {
+      "main": [
+        [
+          {
+            "node": "Wait PDF Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait PDF Export": {
+      "main": [
+        [
+          {
+            "node": "Get PDF Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get PDF Export": {
+      "main": [
+        [
+          {
+            "node": "PDF Export Pending?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PDF Export Pending?": {
+      "main": [
+        [
+          {
+            "node": "Wait PDF Export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Upload Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Upload Files": {
+      "main": [
+        [
+          {
+            "node": "Upload to WorshipTools",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload to WorshipTools": {
+      "main": [
+        [
+          {
+            "node": "Should Publish Thumbnail?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Publish Thumbnail?": {
+      "main": [
+        [
+          {
+            "node": "Canva Export Dl Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Canva Export Dl Thumb": {
+      "main": [
+        [
+          {
+            "node": "Download Dl Thumb",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Dl Thumb": {
+      "main": [
+        [
+          {
+            "node": "Set YouTube Thumb Dl",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set YouTube Thumb Dl": {
+      "main": [
+        [
+          {
+            "node": "Build Combined Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Combined Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Combined",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "676e1c26-acb9-48b1-80dc-043f98a2725b",
+  "nodeGroups": [],
+  "tags": []
+}

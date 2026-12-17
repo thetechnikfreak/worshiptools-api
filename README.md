@@ -23,6 +23,8 @@ Entwickelt für Kirchengemeinden, die ChurchTools für die Gemeinde- und Gottesd
   - [Synchronisations-Steuerung](#synchronisations-steuerung)
 - [6. Linux Headless Folien-Rendering](#6-linux-headless-folien-rendering)
 - [7. Externe Automations-Integrationen (n8n / Make / Webhooks)](#7-externe-automations-integrationen-n8n--make--webhooks)
+- [Privacy](#privacy)
+- [Terms](#terms)
 
 ---
 
@@ -131,6 +133,11 @@ CONFIG_PATH=config.yaml
 # Optional: Firestore Echtzeit-Listener (WorshipTools -> ChurchTools)
 ENABLE_FIRESTORE_LISTENER=1
 FIRESTORE_SYNC_DEBOUNCE_SECONDS=4
+
+# Optional: Zero-Config Canva Team Web Portal (/canva, /portal)
+PORTAL_ACCESS_CODE=
+N8N_WEBHOOK_BASE_URL=https://n8n.deine-gemeinde.de/webhook
+PORTAL_N8N_SECRET=
 ```
 
 > **Tipp zum ChurchTools-Token:** Du findest deinen Login-Token in ChurchTools unter deinem Benutzerprofil ➔ Einstellungen ➔ Berechtigungen / API-Token.
@@ -238,8 +245,22 @@ curl -X POST http://localhost:5000/api/upload \
   -F "file=@Praesentation.pptx"
 ```
 
-#### 2. `POST /api/upload-urls` (Batch-URL-Upload)
-Lädt Dateien direkt von URLs herunter und importiert sie in WorshipTools. Ideal für Webhooks und Cloud-Exporte:
+#### 2. `POST /api/upload-urls` (Batch-URL-Upload & Auto-Cuelist-Platzierung)
+Lädt Dateien direkt von URLs herunter und importiert sie in WorshipTools. Bestehende Bibliotheks-Einträge mit gleichem Namen werden standardmäßig in-place überschrieben (`overwrite: true`). Erkannte Dateien (`Werbung_*`, `Title_*`/`Titel_*`, `Predigt_*`, `Clear_*`) werden automatisch in den passenden Gottesdienst-Ablauf (Matcher über `service_id` oder Datum/Titel) eingefügt bzw. aktualisiert:
+
+- `overwrite` (bool, Standard: `true`): Bestehende Dateien in `media`/`slides` mit gleichem Namen überschreiben.
+- `apply_to_cuelist` (bool, Standard: `true`): Cues automatisch im WorshipTools-Ablauf aktualisieren oder einfügen (Fallback, wenn `cuelist_mode` nicht gesetzt ist).
+- `cuelist_mode` (`"smart"` | `"append"` | `"none"`, optional): Steuert die Ablauf-Platzierung:
+  - `"smart"` (Standard bei `apply_to_cuelist: true`): Erkannte `Werbung_*`, `Title_*`/`Titel_*`, `Predigt_*`, `Clear_*` automatisch einordnen.
+  - `"append"`: Alle hochgeladenen Medien/Präsentationen als neue Cues anhängen (optional in die Gruppe `cuelist_group`).
+  - `"none"`: Nur in die Mediathek hochladen, Ablauf nicht verändern.
+- `cuelist_group` (string, optional): Ziel-Gruppe für `cuelist_mode: "append"` (wird case-insensitive gesucht oder neu am Ende angelegt).
+- `service_id` (string, optional): Explizite Gottesdienst-ID (sonst Auto-Matching über `title`).
+- `auto_advance_seconds` (int, Standard: `8`): Automatischer Folienwechsel für `Werbung`- bzw. angehängte Präsentationen (`cue_foreground.data.autoAdvance`).
+- `auto_advance_loop` (bool, Standard: `true`): Endlosschleife für Präsentations-Folien (`autoAdvanceComplete: "loop"`).
+- `set_song_background` (bool, Standard: `true`): `Clear_*`-Folie als geloopten Hintergrund (`cue_background`) auf alle Lied-Cues setzen.
+- `set_default_background` (bool, Standard: folgt `set_song_background`): `Clear_*`-Folie zusätzlich als accountweiten Standard-Service-Hintergrund (`defaultCueBackground` in `accounts/{account_id}`) setzen.
+- Pro Datei in `files[]` optional: `"role": "default_background"` oder `"set_as_default_background": true`, um ein beliebiges hochgeladenes Bild als Standard-Service-Hintergrund zu setzen.
 
 ```bash
 curl -X POST http://localhost:5000/api/upload-urls \
@@ -247,12 +268,34 @@ curl -X POST http://localhost:5000/api/upload-urls \
   -H "Content-Type: application/json" \
   -d '{
     "title": "Gottesdienst 25.10.2026",
+    "overwrite": true,
+    "apply_to_cuelist": true,
+    "auto_advance_seconds": 8,
+    "auto_advance_loop": true,
+    "set_song_background": true,
     "files": [
-      { "name": "Title_Folie.png", "url": "https://mein-speicher.de/title.png" },
-      { "name": "Werbung.pptx", "url": "https://mein-speicher.de/werbung.pptx" }
+      { "name": "Title_Gottesdienst 25.10.2026.png", "url": "https://mein-speicher.de/title.png" },
+      { "name": "Werbung_Gottesdienst 25.10.2026.pdf", "url": "https://mein-speicher.de/werbung.pdf" }
     ]
   }'
 ```
+
+#### 3. Zusätzliche Hilfs-Endpunkte
+- **`GET /api/worshiptools/cuelists`**: Listet anstehende Gottesdienste/Cuelists (`?include_past=1`, `?rows=50`) für Dropdowns & Auto-Matching.
+- **`GET /api/storage/stats`**: Liefert aktuellen Cloud-Speicherverbrauch, Quota und `percent_used`.
+
+#### 4. Eingebautes Team-Web-Portal (Zero-Config ohne Canva Enterprise)
+- **`GET /canva`** (Alias: **`GET /portal`**): Responsives Browser-Portal für das Medienteam (Canva-Ordnerbrowser, Gottesdienst- & YouTube-Stream-Auto-Matching, 8 s Werbung-Auto-Advance + Loop, One-Click „Alles veröffentlichen“).
+- **`GET /canva/privacy`** & **`GET /canva/terms`**: Zweisprachige Datenschutzerklärung & Nutzungsbedingungen (DE/EN) für die Canva App Marketplace Einreichung.
+- Konfigurierbar über `PORTAL_ACCESS_CODE` (fällt auf `SYNC_API_KEY` zurück), `N8N_WEBHOOK_BASE_URL` und `PORTAL_N8N_SECRET` (`X-Portal-Secret`).
+
+---
+
+### Ready-to-Import n8n-Workflows (`n8n/`)
+- [`n8n/canva-service-publisher.json`](n8n/canva-service-publisher.json): Team-fähige Auth (`CANVA_ALLOWED_BRAND_IDS`, `CANVA_TEAM_ACCESS_CODE`, `PORTAL_N8N_SECRET`), Webhooks `GET /webhook/canva-context` und `GET /webhook/canva-designs` (Ordner-IDs per `CANVA_FOLDER_1_ID` / `CANVA_FOLDER_2_ID`), expliziter PDF-Export mit Polling-Loop, kombinierte Veröffentlichung (WorshipTools + Cuelist + 8 s Loop + optionales YouTube-Thumbnail).
+- [`n8n/canva-media-uploader-starter.json`](n8n/canva-media-uploader-starter.json): Universelle Starter-Vorlage für andere Teams, um Canva-Designs einfach als **Bilder (PNG)**, **PDF** oder **einzelne Seite** in die WorshipTools-Mediathek hochzuladen — optional direkt in eine wählbare Ablauf-Gruppe (`cuelist_mode: "append"`). Nutzt das Server-Driven-UI-Schema (`ui` in `/webhook/canva-context`), ganz ohne eigenes Canva-App-Build.
+- [`n8n/canva-custom-app-blueprint.json`](n8n/canva-custom-app-blueprint.json): Minimaler Blueprint für eigene Canva-Apps komplett in n8n (zeigt alle Feldtypen `text`, `textarea`, `number`, `select`, `segmented`, `checkbox`, `switch`, `info`, `section`, `showWhen` und Action-Routing über `POST /webhook/canva-action`). Schema-Dokumentation: [`N8N_APP_BUILDER.md`](https://github.com/thetechnikfreak/canva-app-worshiptools/blob/main/N8N_APP_BUILDER.md).
+- [`n8n/worshiptools-autofill-fixed.json`](n8n/worshiptools-autofill-fixed.json): Behobene Version des Autofill-Workflows (`\\n`-Syntaxfehler in `Canva Autofill (Gottesdienst)`, `Skip - No Subtitle` zurück an `Loop Over Services` statt Deadlock, `No New Services` NoOp statt `Stop and Error`).
 
 ---
 
@@ -329,6 +372,50 @@ Im Docker-Container ist dieser Prozess vollständig vorinstalliert:
 Über die REST-API lässt sich der Dienst nahtlos in Automationsplattformen wie [n8n](https://n8n.io/), Make oder eigene Skripte einbinden:
 - **Gottesdienst-Abfrage:** Periodischer Abruf von GET /api/churchtools/services oder GET /api/worshiptools/services zur Weiterverarbeitung anstehender Termine.
 - **Folien- & Medien-Upload:** Übergabe von generierten oder exportierten Dateien per POST /api/upload-urls direkt an WorshipTools.
+
+---
+
+## Privacy
+
+**WorshipTools Publisher (Canva App & Team Web Portal)** · Stand: Dezember 2026
+
+### Deutsch — Welche Daten verarbeitet werden
+Diese Anwendung verbindet Canva mit WorshipTools Presenter und YouTube für autorisierte Gemeindeteams. Verarbeitet werden ausschließlich Daten, die für die angeforderte Veröffentlichung erforderlich sind:
+- **Canva-Benutzer- & Team-IDs** (`userId`, `brandId`) aus dem signierten Canva-JWT ausschließlich zur Autorisierungsprüfung.
+- **Design-Metadaten & Exporte** (Design-ID, Titel, PNG-/PDF-/JPG-Exporte) zur Übertragung in die eigene WorshipTools-Mediathek sowie optional als YouTube-Livestream-Thumbnail.
+- **Konfigurationsdaten im Browser** (Backend-URL, Auto-Advance-Einstellungen, gespeicherte Formularwerte) werden lokal im `localStorage` gespeichert.
+
+Es findet kein Verkauf, kein Tracking und keine Weitergabe personenbezogener Daten an unbeteiligte Dritte statt. Exporte werden direkt an die konfigurierten Dienste (WorshipTools / YouTube) weitergeleitet und nicht dauerhaft auf fremden Werbe- oder Analyseservern gespeichert.
+
+**Löschung & Kontakt:** Wende dich an den Administrator deines Gemeindeteams, um eine gespeicherte `brandId`-Freigabe oder Zugangsdaten zu widerrufen.
+
+### English — Data We Process
+This app connects Canva with WorshipTools Presenter and YouTube for authorized church media teams. It processes only the data required to complete user-initiated publishing actions:
+- **Canva identifiers** (`userId`, `brandId`) from Canva's signed JWT solely to verify authorization for the team backend.
+- **Design metadata & exports** (design ID, title, PNG/PDF/JPG exports) to upload slides/graphics to WorshipTools Presenter and optionally set a YouTube live broadcast thumbnail.
+- **Local preferences** (backend URL, auto-advance seconds, toggles, persisted custom fields) stored in the user's browser `localStorage`.
+
+We do not sell, rent, or share user data with third-party advertisers or analytics networks. Exported assets are transmitted strictly to the configured WorshipTools and YouTube accounts.
+
+**Revocation & Deletion:** Contact your team administrator to remove an authorized `brandId`, revoke OAuth connections in Canva/Google, or request deletion of uploaded files in WorshipTools.
+
+---
+
+## Terms
+
+**WorshipTools Publisher (Canva App & Team Web Portal)** · Stand: Dezember 2026
+
+### Deutsch
+- Die App darf ausschließlich von autorisierten Teams für eigene Inhalte genutzt werden, für die entsprechende Rechte an Canva-Design, WorshipTools-Account und YouTube-Kanal vorliegen.
+- Die Nutzung setzt eine einmalige Verbindung eines Backends (z. B. selbst gehostete n8n-Instanz + WorshipTools-API-Gateway) voraus.
+- Die Software wird „wie besehen“ (as is) unter der [MIT-Lizenz](LICENSE) ohne Gewährleistung bereitgestellt. Prüfe veröffentlichte Folien und Thumbnails vor Live-Gottesdiensten.
+- Bei Missbrauch oder Überschreitung von API-Limits externer Anbieter (Canva, Google/YouTube, WorshipTools) kann der Zugang vorübergehend eingeschränkt werden.
+
+### English
+- Use this app only with designs, WorshipTools accounts, and YouTube channels you are authorized to manage.
+- Publishing requires a team backend configured by an administrator (self-hosted n8n webhooks and WorshipTools API gateway).
+- This software is provided "as is" under the [MIT License](LICENSE) without warranty of any kind. Always verify uploaded slides and thumbnails before going live.
+- Access may be limited or revoked if API quotas or platform policies (Canva, Google/YouTube, WorshipTools) are violated.
 
 ---
 

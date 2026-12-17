@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ import yaml
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, stream_with_context
 
+from canva_portal import render_portal_html, render_privacy_html, render_terms_html
 from ct_client import ChurchToolsClient
 from firestore_listener import FirestoreSyncListener
 from pusher_live import PresenterLiveMonitor
@@ -26,6 +28,65 @@ app = Flask(__name__)
 
 # API Key security for incoming webhook/API calls
 API_KEY = os.environ.get("SYNC_API_KEY", "")
+PORTAL_ACCESS_CODE = os.environ.get("PORTAL_ACCESS_CODE", "").strip()
+N8N_WEBHOOK_BASE_URL = os.environ.get("N8N_WEBHOOK_BASE_URL", "").rstrip("/")
+PORTAL_N8N_SECRET = os.environ.get("PORTAL_N8N_SECRET", "").strip()
+
+
+def _parse_bool(val, default=True):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    text = str(val).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _classify_canva_file(name: str, upload_type: str):
+    base = os.path.basename(name or "").strip().lower()
+    if upload_type == "presentation" or base.startswith("werbung"):
+        return "werbung"
+    if base.startswith("title") or base.startswith("titel"):
+        return "title"
+    if base.startswith("predigt"):
+        return "predigt"
+    if base.startswith("clear"):
+        return "clear"
+    return None
+
+
+def _extract_canva_design_id(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"canva\.com/design/([A-Za-z0-9_-]+)", text, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return text
+
+
+def check_portal_auth():
+    expected = PORTAL_ACCESS_CODE or API_KEY
+    if not expected:
+        return True
+    portal_code = request.headers.get("X-Portal-Code", "").strip()
+    if portal_code and portal_code == expected:
+        return True
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer ") and auth_header[7:].strip() == expected:
+        return True
+    api_key_header = request.headers.get("X-API-Key", "").strip()
+    if api_key_header and api_key_header == expected:
+        return True
+    if request.args.get("code") == expected:
+        return True
+    return False
 
 def check_auth():
     if not API_KEY:
@@ -202,9 +263,15 @@ def upload_file_endpoint():
 
     try:
         file_bytes = uploaded.read()
+        overwrite = _parse_bool(request.form.get("overwrite"), default=True)
         if is_presentation:
             media_id = request.form.get("media_id") or None
-            presentation_info = wt_api.upload_media_presentation(name=name, pptx_bytes=file_bytes, media_id=media_id)
+            presentation_info = wt_api.upload_media_presentation(
+                name=name,
+                pptx_bytes=file_bytes,
+                media_id=media_id,
+                overwrite=overwrite,
+            )
             return jsonify({
                 "success": True,
                 "type": "presentation",
@@ -212,7 +279,11 @@ def upload_file_endpoint():
             }), 201
         elif is_media:
             # Upload directly into Presenter media library
-            media_info = wt_api.upload_media_image(name=name, image_bytes=file_bytes)
+            media_info = wt_api.upload_media_image(
+                name=name,
+                image_bytes=file_bytes,
+                overwrite=overwrite,
+            )
             return jsonify({
                 "success": True,
                 "type": "media",
@@ -258,15 +329,42 @@ def upload_urls_endpoint():
     if not files:
         return jsonify({"success": False, "error": "No files provided"}), 400
 
+    overwrite = _parse_bool(data.get("overwrite"), default=True)
+    apply_to_cuelist = _parse_bool(data.get("apply_to_cuelist"), default=True)
+    raw_cuelist_mode = str(data.get("cuelist_mode") or data.get("cuelistMode") or "").strip().lower()
+    if raw_cuelist_mode in ("smart", "append", "none"):
+        cuelist_mode = raw_cuelist_mode
+    else:
+        cuelist_mode = "smart" if apply_to_cuelist else "none"
+    cuelist_group = str(data.get("cuelist_group") or data.get("cuelistGroup") or "").strip() or None
+    service_id = (data.get("service_id") or "").strip() or None
+    set_song_background = _parse_bool(data.get("set_song_background"), default=True)
+    set_default_background = _parse_bool(
+        data.get("set_default_background", data.get("setDefaultBackground")),
+        default=set_song_background,
+    )
+    auto_advance_loop = _parse_bool(data.get("auto_advance_loop"), default=True)
+    try:
+        auto_advance_seconds = int(data.get("auto_advance_seconds", 8))
+    except (TypeError, ValueError):
+        auto_advance_seconds = 8
+
     import requests as req
     results = []
     errors = []
+    classified_assets = {}
+    explicit_default_bg_asset = None
 
     for f in files:
         name = f.get("name") or "file"
         url = f.get("url")
         if not url:
             continue
+        file_role = str(f.get("role") or "").strip().lower()
+        file_is_default_bg = file_role == "default_background" or _parse_bool(
+            f.get("set_as_default_background", f.get("setAsDefaultBackground")),
+            default=False,
+        )
 
         try:
             resp = req.get(url, timeout=90)
@@ -274,12 +372,20 @@ def upload_urls_endpoint():
             content = resp.content
 
             if name.lower().endswith((".pptx", ".ppt", ".pdf")):
-                info = wt_api.upload_media_presentation(name=name, pptx_bytes=content)
+                info = wt_api.upload_media_presentation(name=name, pptx_bytes=content, overwrite=overwrite)
                 results.append({"name": name, "type": "presentation", **info})
+                slot = _classify_canva_file(name, "presentation")
+                if slot and info.get("id"):
+                    classified_assets[slot] = {"id": info["id"], "name": info.get("name") or name}
             elif name.lower().endswith((".jpg", ".jpeg", ".png")):
                 clean_name = os.path.splitext(name)[0]
-                info = wt_api.upload_media_image(name=clean_name, image_bytes=content)
+                info = wt_api.upload_media_image(name=clean_name, image_bytes=content, overwrite=overwrite)
                 results.append({"name": name, "type": "media", **info})
+                slot = _classify_canva_file(name, "media")
+                if slot and info.get("id"):
+                    classified_assets[slot] = {"id": info["id"], "name": info.get("name") or clean_name}
+                if file_is_default_bg and info.get("id"):
+                    explicit_default_bg_asset = {"id": info["id"], "name": info.get("name") or clean_name}
             else:
                 storage_path = wt_api.upload_file(filename=name, file_bytes=content)
                 results.append({"name": name, "type": "file", "storage_path": storage_path})
@@ -287,12 +393,263 @@ def upload_urls_endpoint():
             logging.error(f"Error uploading {name} from {url}: {e}", exc_info=True)
             errors.append({"name": name, "error": str(e)})
 
-    return jsonify({
+    cuelist_result = None
+    cuelist_error = None
+    if cuelist_mode == "smart" and classified_assets:
+        try:
+            matched = wt_api.find_service_by_title_or_date(
+                title=data.get("title") or "",
+                service_id=service_id,
+            )
+            if matched and matched.get("id"):
+                cuelist_result = wt_api.apply_canva_assets_to_cuelist(
+                    service_id=matched["id"],
+                    assets=classified_assets,
+                    auto_advance_seconds=auto_advance_seconds,
+                    auto_advance_loop=auto_advance_loop,
+                    set_song_background=set_song_background,
+                )
+            else:
+                cuelist_result = {"matched": False}
+        except Exception as e:
+            logging.error(f"Error applying uploaded assets to cuelist: {e}", exc_info=True)
+            cuelist_error = str(e)
+    elif cuelist_mode == "append":
+        append_items = [r for r in results if r.get("type") in ("media", "presentation") and r.get("id")]
+        if append_items:
+            try:
+                matched = wt_api.find_service_by_title_or_date(
+                    title=data.get("title") or "",
+                    service_id=service_id,
+                )
+                if matched and matched.get("id"):
+                    cuelist_result = wt_api.append_assets_to_cuelist(
+                        service_id=matched["id"],
+                        items=append_items,
+                        group_name=cuelist_group,
+                        auto_advance_seconds=auto_advance_seconds,
+                        auto_advance_loop=auto_advance_loop,
+                    )
+                else:
+                    cuelist_result = {"matched": False}
+            except Exception as e:
+                logging.error(f"Error appending uploaded assets to cuelist: {e}", exc_info=True)
+                cuelist_error = str(e)
+
+    default_background_result = None
+    default_background_error = None
+    default_bg_target = explicit_default_bg_asset or (
+        classified_assets.get("clear") if set_default_background else None
+    )
+    if default_bg_target and default_bg_target.get("id"):
+        try:
+            wt_api.set_default_service_background(default_bg_target["id"])
+            default_background_result = {
+                "media_id": default_bg_target["id"],
+                "name": default_bg_target["name"],
+                "updated": True,
+            }
+        except Exception as e:
+            logging.error(f"Error setting default service background: {e}", exc_info=True)
+            default_background_error = str(e)
+
+    response_payload = {
         "success": len(errors) == 0,
         "count": len(results),
         "uploaded": results,
-        "errors": errors if errors else None
-    }), (200 if len(results) > 0 else 500)
+        "errors": errors if errors else None,
+        "cuelist": cuelist_result,
+        "default_background": default_background_result,
+    }
+    if cuelist_error:
+        response_payload["cuelist_error"] = cuelist_error
+    if default_background_error:
+        response_payload["default_background_error"] = default_background_error
+
+    return jsonify(response_payload), (200 if len(results) > 0 else 500)
+
+
+@app.route("/api/worshiptools/cuelists", methods=["GET"])
+def get_worshiptools_cuelists():
+    """Return upcoming WorshipTools services/cuelists for dropdowns and auto-matching."""
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    try:
+        include_past = request.args.get("include_past") == "1"
+        rows = int(request.args.get("rows", 50))
+        services = wt_api.list_upcoming_services(include_past=include_past, rows=rows)
+        return jsonify({"success": True, "count": len(services), "services": services})
+    except Exception as e:
+        logging.error(f"Error listing WorshipTools cuelists: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/storage/stats", methods=["GET"])
+def get_storage_stats_endpoint():
+    """Return WorshipTools cloud storage usage and quota."""
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    try:
+        stats = wt_api.get_storage_stats()
+        used = stats.get("used_bytes")
+        quota = stats.get("quota_bytes")
+        percent_used = None
+        if isinstance(used, int) and isinstance(quota, int) and quota > 0:
+            percent_used = round((used / quota) * 100, 1)
+        return jsonify({"success": True, **stats, "percent_used": percent_used})
+    except Exception as e:
+        logging.error(f"Error fetching storage stats: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/canva", methods=["GET"])
+@app.route("/portal", methods=["GET"])
+def canva_portal_page():
+    html = render_portal_html(
+        auth_required=bool(PORTAL_ACCESS_CODE or API_KEY),
+        n8n_configured=bool(N8N_WEBHOOK_BASE_URL),
+    )
+    return Response(html, mimetype="text/html")
+
+
+@app.route("/canva/privacy", methods=["GET"])
+def canva_privacy_page():
+    return Response(render_privacy_html(), mimetype="text/html")
+
+
+@app.route("/canva/terms", methods=["GET"])
+def canva_terms_page():
+    return Response(render_terms_html(), mimetype="text/html")
+
+
+@app.route("/api/portal/services", methods=["GET"])
+def portal_services():
+    if not check_portal_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    try:
+        services = wt_api.list_upcoming_services(include_past=False, rows=50)
+        return jsonify({"success": True, "services": services})
+    except Exception as e:
+        logging.error(f"Portal services error: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+def _format_n8n_error(resp) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            detail = data.get("message") or data.get("error") or ""
+            if detail:
+                return f"n8n HTTP {resp.status_code}: {detail}"
+    except ValueError:
+        pass
+    snippet = (resp.text or "").strip()[:250]
+    return f"n8n HTTP {resp.status_code}: {snippet}" if snippet else f"n8n HTTP {resp.status_code}"
+
+
+@app.route("/api/portal/designs", methods=["GET"])
+def portal_designs():
+    if not check_portal_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    if not N8N_WEBHOOK_BASE_URL:
+        return jsonify({"success": False, "error": "N8N_WEBHOOK_BASE_URL is not configured"}), 503
+    import requests as req
+    try:
+        headers = {}
+        if PORTAL_N8N_SECRET:
+            headers["X-Portal-Secret"] = PORTAL_N8N_SECRET
+        resp = req.get(f"{N8N_WEBHOOK_BASE_URL}/canva-designs", headers=headers, timeout=30)
+        if not resp.ok:
+            err_msg = _format_n8n_error(resp)
+            logging.error("Portal designs proxy error: %s", err_msg)
+            return jsonify({"success": False, "error": err_msg}), 502
+        payload = resp.json()
+        designs = payload.get("designs", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+        return jsonify({"success": True, "designs": designs})
+    except Exception as e:
+        logging.error(f"Portal designs proxy error: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 502
+
+
+@app.route("/api/portal/streams", methods=["GET"])
+def portal_streams():
+    if not check_portal_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    if not N8N_WEBHOOK_BASE_URL:
+        return jsonify({"success": False, "error": "N8N_WEBHOOK_BASE_URL is not configured"}), 503
+    import requests as req
+    try:
+        headers = {}
+        if PORTAL_N8N_SECRET:
+            headers["X-Portal-Secret"] = PORTAL_N8N_SECRET
+        resp = req.get(f"{N8N_WEBHOOK_BASE_URL}/canva-streams", headers=headers, timeout=30)
+        if not resp.ok:
+            err_msg = _format_n8n_error(resp)
+            logging.error("Portal streams proxy error: %s", err_msg)
+            return jsonify({"success": False, "error": err_msg}), 502
+        payload = resp.json()
+        streams = payload.get("streams", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+        return jsonify({"success": True, "streams": streams})
+    except Exception as e:
+        logging.error(f"Portal streams proxy error: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 502
+
+
+@app.route("/api/portal/publish", methods=["POST"])
+def portal_publish():
+    if not check_portal_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    if not N8N_WEBHOOK_BASE_URL:
+        return jsonify({"success": False, "error": "N8N_WEBHOOK_BASE_URL is not configured"}), 503
+
+    data = request.get_json(force=True, silent=True) or {}
+    design_id = _extract_canva_design_id(data.get("designId") or data.get("design_id") or "")
+    if not design_id:
+        return jsonify({"success": False, "error": "Missing designId"}), 400
+
+    try:
+        auto_advance_seconds = int(data.get("auto_advance_seconds", data.get("autoAdvanceSeconds", 8)))
+    except (TypeError, ValueError):
+        auto_advance_seconds = 8
+
+    set_song_background = _parse_bool(data.get("set_song_background", data.get("setSongBackground")), default=True)
+    forward_payload = {
+        "designId": design_id,
+        "title": str(data.get("title") or "Design"),
+        "service_id": (data.get("service_id") or data.get("serviceId") or "").strip() or None,
+        "overwrite": _parse_bool(data.get("overwrite"), default=True),
+        "apply_to_cuelist": _parse_bool(data.get("apply_to_cuelist", data.get("applyToCuelist")), default=True),
+        "auto_advance_seconds": auto_advance_seconds,
+        "auto_advance_loop": _parse_bool(data.get("auto_advance_loop", data.get("autoAdvanceLoop")), default=True),
+        "set_song_background": set_song_background,
+        "set_default_background": _parse_bool(
+            data.get("set_default_background", data.get("setDefaultBackground")),
+            default=set_song_background,
+        ),
+        "publishThumbnail": _parse_bool(data.get("publishThumbnail", data.get("publish_thumbnail")), default=False),
+        "videoId": (data.get("videoId") or data.get("video_id") or "").strip() or None,
+        "thumbnailPage": int(data.get("thumbnailPage", 1) or 1),
+    }
+
+    import requests as req
+    try:
+        headers = {"Content-Type": "application/json"}
+        if PORTAL_N8N_SECRET:
+            headers["X-Portal-Secret"] = PORTAL_N8N_SECRET
+        resp = req.post(
+            f"{N8N_WEBHOOK_BASE_URL}/canva-download",
+            headers=headers,
+            json=forward_payload,
+            timeout=180,
+        )
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {"ok": resp.ok, "error": resp.text[:500]}
+        return jsonify(body), resp.status_code
+    except Exception as e:
+        logging.error(f"Portal publish proxy error: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 502
 
 _service_type_names = {}
 

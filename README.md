@@ -377,6 +377,8 @@ Im Docker-Container ist dieser Prozess vollständig vorinstalliert:
 
 ## Privacy
 
+> Eigenständige Seite (ohne `#`-Anker): [`PRIVACY.md`](PRIVACY.md)
+
 **WorshipTools Publisher (Canva App & Team Web Portal)** · Stand: Dezember 2026
 
 ### Deutsch — Welche Daten verarbeitet werden
@@ -402,6 +404,8 @@ We do not sell, rent, or share user data with third-party advertisers or analyti
 ---
 
 ## Terms
+
+> Eigenständige Seite (ohne `#`-Anker): [`TERMS.md`](TERMS.md)
 
 **WorshipTools Publisher (Canva App & Team Web Portal)** · Stand: Dezember 2026
 

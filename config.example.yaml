@@ -36,3 +36,33 @@ role_map:
   "Band": "Musik allgemein"
 
 people_map: {}
+
+# Dynamischer Werbefolien-Builder (ChurchTools Events + transparente Canva-PNG-Overlays)
+ads_builder:
+  default_mode: "canva"          # "canva" (unverändert), "churchtools" oder "hybrid"
+  calendars: []                  # Leer = alle öffentlichen ChurchTools-Kalender ohne iCal-Abo
+  exclude_calendars: []          # Optional: Kalender-Namen oder -IDs ausschließen
+  days_ahead: 21                 # Zeitraum für kommende Termine in Tagen
+  exclude_internal: true         # Interne Termine nicht auf Werbefolien zeigen
+  exclude_ical_calendars: true   # Externe iCal-Abos (z. B. Feiertage/Ferien) ignorieren
+  exclude_current_service: true  # Aktuellen Morgengottesdienst desselben Tages ausblenden
+  exclude_titles: []             # Optional: Teilstrings für auszuschließende Titel
+  deduplicate: true              # Gleiche Titel am selben Datum nur einmal anzeigen
+  include_overview: true         # Übersichtsfolie(n) "Nächste Termine" erstellen
+  overview_eyebrow: "TERMINE"
+  overview_title: "Nächste Termine"
+  overview_max_per_slide: 5
+  overview_max_slides: 3
+  detail_mode: "rich"            # "rich" (Bild/Text/Link), "image_only", "all", "none"
+  max_events: 15
+  max_detail_slides: 6
+  slide_order:
+    - "canva"
+    - "ct_overview"
+    - "ct_details"
+    - "overlays"
+  overlay_webhook_url: ""        # Optional: Webhook für transparente PNG-Overlays (z. B. Social-Folien)
+  use_n8n_overlay_webhook: false # true = nutzt ${N8N_WEBHOOK_BASE_URL}/canva-static-ads
+  overlay_cache_seconds: 300
+  clear_corner_retouch: false    # Nur bei Fallback auf Clear-Folie mit Logo in der Ecke
+  logo_mask_box: [0.84, 0.80, 1.0, 1.0]

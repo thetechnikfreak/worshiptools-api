@@ -11,6 +11,12 @@ import yaml
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, stream_with_context
 
+from ads_builder import (
+    AdsSlideBuilder,
+    extract_date_from_title,
+    merge_ads_config,
+    render_ads_preview_html,
+)
 from canva_portal import render_portal_html, render_privacy_html, render_terms_html
 from ct_client import ChurchToolsClient
 from firestore_listener import FirestoreSyncListener
@@ -48,8 +54,17 @@ def _parse_bool(val, default=True):
     return default
 
 
-def _classify_canva_file(name: str, upload_type: str):
+def _classify_canva_file(name: str, upload_type: str, role: str = ""):
+    norm_role = (role or "").strip().lower()
+    if norm_role in ("ads_background", "ads_bg", "werbung_bg"):
+        return "ads_background"
+    if norm_role in ("ads_overlay", "overlay"):
+        return "ads_overlay"
     base = os.path.basename(name or "").strip().lower()
+    if base.startswith(("adsbg", "ads_bg", "werbungbg", "werbung_bg")):
+        return "ads_background"
+    if base.startswith(("adsoverlay", "ads_overlay")):
+        return "ads_overlay"
     if upload_type == "presentation" or base.startswith("werbung"):
         return "werbung"
     if base.startswith("title") or base.startswith("titel"):
@@ -132,6 +147,7 @@ live_monitor = PresenterLiveMonitor(
     wt_api,
     target_machine_id=os.environ.get("WORSHIPTOOLS_TARGET_MACHINE_ID") or None,
 )
+ads_builder = AdsSlideBuilder()
 
 sync_lock = threading.Lock()
 last_sync_result = {}
@@ -140,6 +156,136 @@ last_sync_result = {}
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def _safe_load_config():
+    try:
+        cfg = load_config()
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _get_data_dir() -> str:
+    return os.path.dirname(os.path.abspath(STATE_DB)) or "data"
+
+
+def _parse_optional_date(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text[:10]).date()
+    except ValueError:
+        return extract_date_from_title(text)
+
+
+def _sanitize_overlay_filename(raw_name: str) -> str:
+    base = os.path.basename(str(raw_name or "").strip())
+    stem, ext = os.path.splitext(base)
+    clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
+    if not clean_stem:
+        return ""
+    if ext.lower() != ".png":
+        return ""
+    return f"{clean_stem}.png"
+
+
+def _resolve_ads_background(
+    explicit_bytes=None,
+    clear_bytes=None,
+    background_url=None,
+    data_dir=None,
+):
+    """Resolve Sunday logo-free background bytes using explicit -> URL -> last saved -> Clear -> None."""
+    import requests as req
+
+    target_dir = data_dir or _get_data_dir()
+    if explicit_bytes:
+        return explicit_bytes, False, "request_background"
+    if background_url:
+        try:
+            resp = req.get(str(background_url).strip(), timeout=45)
+            resp.raise_for_status()
+            ads_builder.save_last_background(resp.content, target_dir)
+            return resp.content, False, "background_url"
+        except Exception as e:
+            logging.warning("Failed to download ads_background_url %s: %s", background_url, e)
+    last_saved = ads_builder.load_last_background(target_dir)
+    if last_saved:
+        return last_saved, False, "last_saved_background"
+    if clear_bytes:
+        return clear_bytes, True, "clear_fallback"
+    return None, False, "default_gradient"
+
+
+def _build_ads_deck_from_inputs(
+    ads_cfg,
+    background_bytes=None,
+    is_clear_fallback=False,
+    canva_slides=None,
+    explicit_overlay_bytes=None,
+    explicit_overlay_urls=None,
+    reference_date=None,
+    overrides=None,
+    force_refresh_overlays=False,
+    data_dir=None,
+):
+    """Fetch ChurchTools events (gracefully), load transparent overlays, and render an ad deck."""
+    target_dir = data_dir or _get_data_dir()
+    eff_cfg = dict(ads_cfg)
+    if overrides:
+        for k, v in overrides.items():
+            if v is not None:
+                eff_cfg[k] = v
+
+    ct_error = None
+    events = []
+    meta = {"from_date": "", "to_date": "", "calendars_used": [], "raw_count": 0, "filtered_count": 0}
+    try:
+        events, meta = ads_builder.fetch_events(
+            ct_client=ct_client,
+            config=eff_cfg,
+            reference_date=reference_date,
+        )
+    except Exception as e:
+        ct_error = str(e)
+        logging.warning("ChurchTools appointment fetch failed during ads generation: %s", e)
+
+    overlay_items, overlay_source = ads_builder.load_overlays(
+        config=eff_cfg,
+        data_dir=target_dir,
+        explicit_bytes=explicit_overlay_bytes,
+        explicit_urls=explicit_overlay_urls,
+        n8n_base_url=N8N_WEBHOOK_BASE_URL,
+        n8n_secret=PORTAL_N8N_SECRET,
+        force_refresh=force_refresh_overlays,
+    )
+
+    window_label = ""
+    if meta.get("from_date") and meta.get("to_date"):
+        try:
+            d0 = datetime.fromisoformat(meta["from_date"]).date()
+            d1 = datetime.fromisoformat(meta["to_date"]).date()
+            window_label = f"{d0.day:02d}.{d0.month:02d}. – {d1.day:02d}.{d1.month:02d}."
+        except ValueError:
+            window_label = ""
+
+    result = ads_builder.build_deck(
+        events=events,
+        background_bytes=background_bytes,
+        canva_slides=canva_slides,
+        overlay_images=overlay_items,
+        config=eff_cfg,
+        image_fetcher=ct_client.download_image,
+        is_clear_fallback=is_clear_fallback,
+        default_theme=str(eff_cfg.get("default_theme") or "dark"),
+        window_label=window_label,
+    )
+    result.stats["overlay_source"] = overlay_source
+    if ct_error:
+        result.stats["churchtools_error"] = ct_error
+    return result, meta, overlay_source
 
 
 def run_full_sync(dry_run=False, trigger="manual"):
@@ -326,7 +472,11 @@ def upload_urls_endpoint():
 
     data = request.get_json(force=True, silent=True) or {}
     files = data.get("files") or []
-    if not files:
+    ads_cfg = merge_ads_config(_safe_load_config())
+    raw_ads_mode = str(data.get("ads_mode") or data.get("adsMode") or ads_cfg["default_mode"]).strip().lower()
+    ads_mode = raw_ads_mode if raw_ads_mode in ("canva", "churchtools", "hybrid") else "canva"
+
+    if not files and ads_mode not in ("churchtools", "hybrid"):
         return jsonify({"success": False, "error": "No files provided"}), 400
 
     overwrite = _parse_bool(data.get("overwrite"), default=True)
@@ -344,6 +494,10 @@ def upload_urls_endpoint():
         default=set_song_background,
     )
     auto_advance_loop = _parse_bool(data.get("auto_advance_loop"), default=True)
+    upload_ads_background = _parse_bool(
+        data.get("upload_ads_background", data.get("uploadAdsBackground")),
+        default=False,
+    )
     try:
         auto_advance_seconds = int(data.get("auto_advance_seconds", 8))
     except (TypeError, ValueError):
@@ -354,6 +508,13 @@ def upload_urls_endpoint():
     errors = []
     classified_assets = {}
     explicit_default_bg_asset = None
+    ads_background_bytes = None
+    clear_bytes = None
+    explicit_overlay_bytes = []
+    canva_werbung_bytes = None
+    canva_werbung_name = None
+    ads_builder_stats = None
+    data_dir = _get_data_dir()
 
     for f in files:
         name = f.get("name") or "file"
@@ -370,28 +531,114 @@ def upload_urls_endpoint():
             resp = req.get(url, timeout=90)
             resp.raise_for_status()
             content = resp.content
+            lower_name = name.lower()
 
-            if name.lower().endswith((".pptx", ".ppt", ".pdf")):
+            if lower_name.endswith((".pptx", ".ppt", ".pdf")):
+                slot = _classify_canva_file(name, "presentation", role=file_role)
+                if ads_mode in ("churchtools", "hybrid") and slot == "werbung":
+                    canva_werbung_bytes = content
+                    canva_werbung_name = name
+                    continue
                 info = wt_api.upload_media_presentation(name=name, pptx_bytes=content, overwrite=overwrite)
                 results.append({"name": name, "type": "presentation", **info})
-                slot = _classify_canva_file(name, "presentation")
                 if slot and info.get("id"):
                     classified_assets[slot] = {"id": info["id"], "name": info.get("name") or name}
-            elif name.lower().endswith((".jpg", ".jpeg", ".png")):
+            elif lower_name.endswith((".jpg", ".jpeg", ".png")):
+                slot = _classify_canva_file(name, "media", role=file_role)
+                if slot == "ads_background":
+                    ads_background_bytes = content
+                    ads_builder.save_last_background(content, data_dir)
+                    if not upload_ads_background and not file_is_default_bg:
+                        continue
+                elif slot == "ads_overlay":
+                    explicit_overlay_bytes.append((name, content))
+                    continue
+
+                if slot == "clear":
+                    clear_bytes = content
+
                 clean_name = os.path.splitext(name)[0]
                 info = wt_api.upload_media_image(name=clean_name, image_bytes=content, overwrite=overwrite)
                 results.append({"name": name, "type": "media", **info})
-                slot = _classify_canva_file(name, "media")
-                if slot and info.get("id"):
+                if slot in ("title", "predigt", "clear", "werbung") and info.get("id"):
                     classified_assets[slot] = {"id": info["id"], "name": info.get("name") or clean_name}
                 if file_is_default_bg and info.get("id"):
                     explicit_default_bg_asset = {"id": info["id"], "name": info.get("name") or clean_name}
             else:
+                slot = _classify_canva_file(name, "file", role=file_role)
+                if slot == "ads_overlay":
+                    explicit_overlay_bytes.append((name, content))
+                    continue
+                if slot == "ads_background":
+                    ads_background_bytes = content
+                    ads_builder.save_last_background(content, data_dir)
+                    continue
                 storage_path = wt_api.upload_file(filename=name, file_bytes=content)
                 results.append({"name": name, "type": "file", "storage_path": storage_path})
         except Exception as e:
             logging.error(f"Error uploading {name} from {url}: {e}", exc_info=True)
             errors.append({"name": name, "error": str(e)})
+
+    if ads_mode in ("churchtools", "hybrid"):
+        try:
+            bg_bytes, is_clear_fallback, bg_source = _resolve_ads_background(
+                explicit_bytes=ads_background_bytes,
+                clear_bytes=clear_bytes,
+                background_url=data.get("ads_background_url") or data.get("adsBackgroundUrl"),
+                data_dir=data_dir,
+            )
+            canva_slides = None
+            if ads_mode == "hybrid" and canva_werbung_bytes:
+                canva_slides = wt_api.render_presentation_to_images(
+                    name=canva_werbung_name or "Werbung.pdf",
+                    pptx_bytes=canva_werbung_bytes,
+                )
+
+            overrides = {}
+            if data.get("ads_days_ahead") is not None:
+                try:
+                    overrides["days_ahead"] = int(data.get("ads_days_ahead"))
+                except (TypeError, ValueError):
+                    pass
+            if data.get("ads_calendars") is not None:
+                overrides["calendars"] = data.get("ads_calendars")
+            if data.get("ads_detail_mode") is not None:
+                overrides["detail_mode"] = str(data.get("ads_detail_mode")).strip().lower()
+            if data.get("ads_include_overview") is not None:
+                overrides["include_overview"] = _parse_bool(data.get("ads_include_overview"), default=True)
+            if isinstance(data.get("ads_slide_order"), list) and data.get("ads_slide_order"):
+                overrides["slide_order"] = data.get("ads_slide_order")
+
+            ref_date = _parse_optional_date(data.get("service_date") or data.get("title") or "")
+            deck, _meta, _ov_source = _build_ads_deck_from_inputs(
+                ads_cfg=ads_cfg,
+                background_bytes=bg_bytes,
+                is_clear_fallback=is_clear_fallback,
+                canva_slides=canva_slides,
+                explicit_overlay_bytes=explicit_overlay_bytes or None,
+                explicit_overlay_urls=data.get("overlay_urls") or data.get("overlayUrls"),
+                reference_date=ref_date,
+                overrides=overrides,
+                force_refresh_overlays=_parse_bool(data.get("refresh_overlays"), default=False),
+                data_dir=data_dir,
+            )
+            ads_builder_stats = {**deck.stats, "ads_mode": ads_mode, "background_source": bg_source}
+
+            if deck.slides:
+                safe_title = re.sub(r'[\\/:*?"<>|]+', "", str(data.get("title") or "Termine")).strip() or "Termine"
+                pres_name = canva_werbung_name or f"Werbung_{safe_title}.pdf"
+                info = wt_api.upload_media_presentation_images(
+                    name=pres_name,
+                    slide_images=deck.slides,
+                    overwrite=overwrite,
+                    is_pdf=True,
+                )
+                results.append({"name": pres_name, "type": "presentation", **info})
+                if info.get("id"):
+                    classified_assets["werbung"] = {"id": info["id"], "name": info.get("name") or pres_name}
+        except Exception as e:
+            logging.error(f"Error building dynamic ads presentation: {e}", exc_info=True)
+            errors.append({"name": "ads_builder", "error": str(e)})
 
     cuelist_result = None
     cuelist_error = None
@@ -465,6 +712,8 @@ def upload_urls_endpoint():
         response_payload["cuelist_error"] = cuelist_error
     if default_background_error:
         response_payload["default_background_error"] = default_background_error
+    if ads_builder_stats is not None:
+        response_payload["ads_builder"] = ads_builder_stats
 
     return jsonify(response_payload), (200 if len(results) > 0 else 500)
 
@@ -630,6 +879,9 @@ def portal_publish():
         "videoId": (data.get("videoId") or data.get("video_id") or "").strip() or None,
         "thumbnailPage": int(data.get("thumbnailPage", 1) or 1),
     }
+    raw_ads_mode = data.get("ads_mode") or data.get("adsMode")
+    if raw_ads_mode:
+        forward_payload["ads_mode"] = str(raw_ads_mode).strip().lower()
 
     import requests as req
     try:
@@ -650,6 +902,249 @@ def portal_publish():
     except Exception as e:
         logging.error(f"Portal publish proxy error: {e}", exc_info=True)
         return jsonify({"success": False, "error": str(e)}), 502
+
+
+@app.route("/api/ads/events", methods=["GET"])
+def ads_events_endpoint():
+    """Return filtered upcoming ChurchTools appointments used by the ads slide builder."""
+    if not (check_auth() or check_portal_auth()):
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    try:
+        ads_cfg = merge_ads_config(_safe_load_config())
+        overrides = {}
+        if request.args.get("days_ahead"):
+            overrides["days_ahead"] = int(request.args.get("days_ahead"))
+        cals_arg = (request.args.get("calendars") or "").strip()
+        if cals_arg:
+            overrides["calendars"] = [c.strip() for c in cals_arg.split(",") if c.strip()]
+        ref_date = _parse_optional_date(request.args.get("service_date") or request.args.get("date"))
+        events, meta = ads_builder.fetch_events(
+            ct_client=ct_client,
+            config=ads_cfg,
+            reference_date=ref_date,
+            overrides=overrides,
+        )
+        return jsonify({"success": True, **meta, "events": events})
+    except Exception as e:
+        logging.error(f"Error fetching ads events: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/ads/preview", methods=["GET"])
+def ads_preview_endpoint():
+    """Render a preview gallery (HTML), JSON metadata, or single JPEG slide for the ads deck."""
+    if not (check_auth() or check_portal_auth()):
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    try:
+        ads_cfg = merge_ads_config(_safe_load_config())
+        overrides = {}
+        if request.args.get("days_ahead"):
+            overrides["days_ahead"] = int(request.args.get("days_ahead"))
+        if request.args.get("detail_mode"):
+            overrides["detail_mode"] = request.args.get("detail_mode").strip().lower()
+        if request.args.get("include_overview") is not None:
+            overrides["include_overview"] = _parse_bool(request.args.get("include_overview"), default=True)
+        cals_arg = (request.args.get("calendars") or "").strip()
+        if cals_arg:
+            overrides["calendars"] = [c.strip() for c in cals_arg.split(",") if c.strip()]
+        ref_date = _parse_optional_date(request.args.get("service_date") or request.args.get("date"))
+        force_refresh = _parse_bool(request.args.get("refresh"), default=False)
+
+        bg_bytes, is_clear_fallback, bg_source = _resolve_ads_background(
+            background_url=request.args.get("background_url") or None,
+            data_dir=_get_data_dir(),
+        )
+        deck, meta, overlay_source = _build_ads_deck_from_inputs(
+            ads_cfg=ads_cfg,
+            background_bytes=bg_bytes,
+            is_clear_fallback=is_clear_fallback,
+            reference_date=ref_date,
+            overrides=overrides,
+            force_refresh_overlays=force_refresh,
+            data_dir=_get_data_dir(),
+        )
+
+        slide_param = request.args.get("slide")
+        if slide_param is not None:
+            try:
+                slide_idx = int(slide_param)
+            except ValueError:
+                return jsonify({"success": False, "error": "Invalid slide index"}), 400
+            if slide_idx < 1 or slide_idx > len(deck.slides):
+                return jsonify({"success": False, "error": "Slide index out of range"}), 404
+            return Response(deck.slides[slide_idx - 1][0], mimetype="image/jpeg")
+
+        if (request.args.get("format") or "").strip().lower() == "json":
+            return jsonify({
+                "success": True,
+                "stats": deck.stats,
+                "labels": deck.labels,
+                "background_source": bg_source,
+                "overlay_source": overlay_source,
+                **meta,
+            })
+
+        html_doc = render_ads_preview_html(
+            result=deck,
+            meta=meta,
+            overlay_source=overlay_source,
+            background_source=bg_source,
+            query_params={
+                "days_ahead": str(overrides.get("days_ahead", ads_cfg.get("days_ahead", 21))),
+                "detail_mode": str(overrides.get("detail_mode", ads_cfg.get("detail_mode", "rich"))),
+            },
+        )
+        return Response(html_doc, mimetype="text/html")
+    except Exception as e:
+        logging.error(f"Error rendering ads preview: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/ads/generate", methods=["POST"])
+def ads_generate_endpoint():
+    """Standalone ChurchTools + transparent-PNG ads deck generator and WorshipTools uploader."""
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        ads_cfg = merge_ads_config(_safe_load_config())
+        overrides = {}
+        if data.get("days_ahead") is not None:
+            overrides["days_ahead"] = int(data.get("days_ahead"))
+        if data.get("calendars") is not None:
+            overrides["calendars"] = data.get("calendars")
+        if data.get("detail_mode") is not None:
+            overrides["detail_mode"] = str(data.get("detail_mode")).strip().lower()
+        if data.get("include_overview") is not None:
+            overrides["include_overview"] = _parse_bool(data.get("include_overview"), default=True)
+        if isinstance(data.get("slide_order"), list) and data.get("slide_order"):
+            overrides["slide_order"] = data.get("slide_order")
+
+        ref_date = _parse_optional_date(data.get("service_date") or data.get("title") or "")
+        bg_bytes, is_clear_fallback, bg_source = _resolve_ads_background(
+            background_url=data.get("background_url") or data.get("ads_background_url"),
+            data_dir=_get_data_dir(),
+        )
+        deck, meta, overlay_source = _build_ads_deck_from_inputs(
+            ads_cfg=ads_cfg,
+            background_bytes=bg_bytes,
+            is_clear_fallback=is_clear_fallback,
+            explicit_overlay_urls=data.get("overlay_urls") or data.get("overlayUrls"),
+            reference_date=ref_date,
+            overrides=overrides,
+            force_refresh_overlays=_parse_bool(data.get("refresh_overlays"), default=False),
+            data_dir=_get_data_dir(),
+        )
+
+        upload = _parse_bool(data.get("upload"), default=True)
+        apply_to_cuelist = _parse_bool(data.get("apply_to_cuelist"), default=True)
+        overwrite = _parse_bool(data.get("overwrite"), default=True)
+        service_id = (data.get("service_id") or "").strip() or None
+        auto_advance_loop = _parse_bool(data.get("auto_advance_loop"), default=True)
+        try:
+            auto_advance_seconds = int(data.get("auto_advance_seconds", 8))
+        except (TypeError, ValueError):
+            auto_advance_seconds = 8
+
+        raw_name = str(data.get("name") or "").strip()
+        if not raw_name:
+            safe_title = re.sub(r'[\\/:*?"<>|]+', "", str(data.get("title") or "Termine")).strip() or "Termine"
+            raw_name = f"Werbung_{safe_title}.pdf"
+
+        uploaded_info = None
+        cuelist_result = None
+        if upload and deck.slides:
+            uploaded_info = wt_api.upload_media_presentation_images(
+                name=raw_name,
+                slide_images=deck.slides,
+                overwrite=overwrite,
+                is_pdf=True,
+            )
+            if apply_to_cuelist and uploaded_info.get("id"):
+                matched = wt_api.find_service_by_title_or_date(
+                    title=str(data.get("title") or ""),
+                    service_id=service_id,
+                )
+                if matched and matched.get("id"):
+                    cuelist_result = wt_api.apply_canva_assets_to_cuelist(
+                        service_id=matched["id"],
+                        assets={"werbung": {"id": uploaded_info["id"], "name": uploaded_info.get("name") or raw_name}},
+                        auto_advance_seconds=auto_advance_seconds,
+                        auto_advance_loop=auto_advance_loop,
+                        set_song_background=False,
+                    )
+                else:
+                    cuelist_result = {"matched": False}
+
+        return jsonify({
+            "success": True,
+            "stats": {**deck.stats, "background_source": bg_source, "overlay_source": overlay_source},
+            "labels": deck.labels,
+            "uploaded": uploaded_info,
+            "cuelist": cuelist_result,
+            **meta,
+        })
+    except Exception as e:
+        logging.error(f"Error generating ads deck: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/ads/overlays", methods=["GET"])
+def ads_overlays_list():
+    """List local fallback transparent PNG overlays."""
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    ads_cfg = merge_ads_config(_safe_load_config())
+    folder = ads_builder.get_overlay_dir(ads_cfg, _get_data_dir())
+    files = []
+    if os.path.isdir(folder):
+        for fname in sorted(os.listdir(folder)):
+            if fname.lower().endswith(".png"):
+                fpath = os.path.join(folder, fname)
+                if os.path.isfile(fpath):
+                    files.append({"name": fname, "size": os.path.getsize(fpath)})
+    return jsonify({"success": True, "directory": folder, "overlays": files})
+
+
+@app.route("/api/ads/overlays", methods=["POST"])
+def ads_overlays_upload():
+    """Upload a transparent PNG overlay into the local fallback overlay folder."""
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    if "file" not in request.files:
+        return jsonify({"success": False, "error": "No file part in the request"}), 400
+    uploaded = request.files["file"]
+    desired_name = request.form.get("name") or uploaded.filename or ""
+    safe_name = _sanitize_overlay_filename(desired_name)
+    if not safe_name:
+        return jsonify({"success": False, "error": "Only valid .png filenames are allowed"}), 400
+    ads_cfg = merge_ads_config(_safe_load_config())
+    folder = ads_builder.get_overlay_dir(ads_cfg, _get_data_dir())
+    os.makedirs(folder, exist_ok=True)
+    data = uploaded.read()
+    if not data:
+        return jsonify({"success": False, "error": "Uploaded file is empty"}), 400
+    out_path = os.path.join(folder, safe_name)
+    with open(out_path, "wb") as fp:
+        fp.write(data)
+    return jsonify({"success": True, "name": safe_name, "size": len(data)}), 201
+
+
+@app.route("/api/ads/overlays/<path:filename>", methods=["DELETE"])
+def ads_overlays_delete(filename):
+    """Delete a local fallback transparent PNG overlay by filename."""
+    if not check_auth():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    safe_name = _sanitize_overlay_filename(filename)
+    if not safe_name or safe_name != os.path.basename(filename):
+        return jsonify({"success": False, "error": "Invalid overlay filename"}), 400
+    ads_cfg = merge_ads_config(_safe_load_config())
+    folder = ads_builder.get_overlay_dir(ads_cfg, _get_data_dir())
+    target = os.path.join(folder, safe_name)
+    if not os.path.isfile(target):
+        return jsonify({"success": False, "error": "Overlay not found"}), 404
+    os.unlink(target)
+    return jsonify({"success": True, "deleted": safe_name})
 
 _service_type_names = {}
 

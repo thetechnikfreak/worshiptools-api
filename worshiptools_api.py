@@ -907,30 +907,16 @@ class Worshiptools_API:
             "overwritten": bool(existing_id),
         }
 
-    def upload_media_presentation(
-        self,
-        name: str,
-        pptx_bytes: bytes,
-        media_id: Optional[str] = None,
-        overwrite: bool = True,
-    ) -> Dict[str, Any]:
+    def render_presentation_to_images(self, name: str, pptx_bytes: bytes) -> List[tuple]:
         """
-        Uploads a PowerPoint presentation (.pptx) or PDF presentation (.pdf) to WorshipTools Presenter:
-        1. If PDF: Uses pdftoppm directly for 100% pixel-perfect vector and font rendering (Canva PDF).
+        Renders a PDF or PPTX presentation into a list of (jpeg_bytes, width, height) tuples.
+        1. If PDF: Uses pdftoppm directly for vector/font-accurate rendering.
         2. If PPTX: Uses PowerPoint COM (Windows) or LibreOffice headless + pdftoppm (Linux).
-        3. Uploads presentation file and slide images to Firebase Storage under accounts/{account_id}/slides/{presentation_id}/
-        4. Registers or overwrites in Firestore 'accounts/{account_id}/slides/{presentation_id}'.
+        3. Fallback: Blank dark slides matching slide count.
         """
-        import io, zipfile, tempfile, shutil, urllib.parse, subprocess, glob, logging
+        import io, zipfile, tempfile, shutil, subprocess, glob, logging
         from PIL import Image
 
-        existing_id = None
-        if media_id is None and overwrite:
-            try:
-                existing_id = self.find_library_item_by_name("slides", name)
-            except Exception as e:
-                logger.warning("Slides lookup before overwrite failed for %r: %s", name, e)
-        presentation_id = media_id or existing_id or str(uuid.uuid4())
         slide_images = []  # list of (bytes, width, height)
         is_pdf = name.lower().endswith(".pdf") or pptx_bytes.startswith(b"%PDF-")
 
@@ -1035,7 +1021,7 @@ class Worshiptools_API:
                     try: shutil.rmtree(temp_dir)
                     except: pass
 
-        # 3. Fallback: extract embedded slide images or render slides with Pillow
+        # 4. Fallback: render blank dark slides matching slide count
         if not slide_images:
             slide_count = 1
             try:
@@ -1051,12 +1037,41 @@ class Worshiptools_API:
                 im.save(buf, format="JPEG", quality=85)
                 slide_images.append((buf.getvalue(), 1920, 1080))
 
-        # Extract PowerPoint speaker notes (skipping hidden slides and sldNum/sldImg placeholders)
-        slide_notes_list = [] if is_pdf else self._extract_pptx_slide_notes(pptx_bytes)
+        return slide_images
+
+    def upload_media_presentation_images(
+        self,
+        name: str,
+        slide_images: List[tuple],
+        media_id: Optional[str] = None,
+        overwrite: bool = True,
+        slide_notes_list: Optional[List[str]] = None,
+        source_bytes: Optional[bytes] = None,
+        is_pdf: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Uploads pre-rendered slide images [(jpeg_bytes, width, height), ...] as a WorshipTools
+        Presenter 'slides' presentation, creating thumbnails and patching Firestore.
+        """
+        import io, urllib.parse
+        from PIL import Image
+
+        if not slide_images:
+            raise ValueError("Cannot upload empty presentation (no slide images)")
+
+        existing_id = None
+        if media_id is None and overwrite:
+            try:
+                existing_id = self.find_library_item_by_name("slides", name)
+            except Exception as e:
+                logger.warning("Slides lookup before overwrite failed for %r: %s", name, e)
+        presentation_id = media_id or existing_id or str(uuid.uuid4())
+        notes_list = slide_notes_list or []
 
         # Precompute thumbnails & check cloud storage quota before uploading
         prepared_slides = []
-        total_upload_bytes = 0 if is_pdf else len(pptx_bytes)
+        total_upload_bytes = (0 if is_pdf else len(source_bytes or b""))
+        total_slide_bytes = 0
         for img_bytes, w, h in slide_images:
             ratio = h / w if w else 9 / 16
             thumb_w = 600
@@ -1067,22 +1082,23 @@ class Worshiptools_API:
                 thumb_im.save(thumb_buf, format="JPEG", quality=85)
                 thumb_bytes = thumb_buf.getvalue()
             prepared_slides.append((img_bytes, thumb_bytes, w, h))
+            total_slide_bytes += len(img_bytes)
             total_upload_bytes += len(img_bytes) + len(thumb_bytes)
 
         self._check_storage_quota(total_upload_bytes)
 
         encoded_filename = urllib.parse.quote(name, safe="")
 
-        # 3. Upload source file ONLY for PowerPoint (Presenter 2026 does not upload raw PDFs or set fileURL for PDFs)
-        if not is_pdf:
+        # Upload source file ONLY for PowerPoint (Presenter 2026 does not upload raw PDFs or set fileURL for PDFs)
+        if not is_pdf and source_bytes:
             file_mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             self._upload_to_firebase_storage(
                 f"accounts/{self.account_id}/slides/{presentation_id}/{name}",
-                pptx_bytes,
+                source_bytes,
                 content_type=file_mime,
             )
 
-        # 4. Upload each slide image and thumbnail
+        # Upload each slide image and thumbnail
         slide_values = []
         max_w, max_h = 1920, 1080
 
@@ -1104,7 +1120,7 @@ class Worshiptools_API:
                 content_type="image/jpeg",
             )
 
-            slide_notes = slide_notes_list[idx] if idx < len(slide_notes_list) else ""
+            slide_notes = notes_list[idx] if idx < len(notes_list) else ""
             layer_id = str(uuid.uuid4())
             slide_values.append({
                 "mapValue": {
@@ -1168,7 +1184,7 @@ class Worshiptools_API:
                 "fileURL": {"stringValue": f"presenter://accounts/{self.account_id}/slides/{presentation_id}/{encoded_filename}"}
             }
 
-        # 5. Register in Firestore accounts/{account_id}/slides/{presentation_id}
+        # Register in Firestore accounts/{account_id}/slides/{presentation_id}
         slides_doc_payload = {
             "fields": {
                 "name": {"stringValue": name},
@@ -1218,9 +1234,35 @@ class Worshiptools_API:
             "slides": len(slide_images),
             "width": max_w,
             "height": max_h,
-            "size": len(pptx_bytes),
+            "size": len(source_bytes) if source_bytes is not None else total_slide_bytes,
             "overwritten": bool(existing_id),
         }
+
+    def upload_media_presentation(
+        self,
+        name: str,
+        pptx_bytes: bytes,
+        media_id: Optional[str] = None,
+        overwrite: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Uploads a PowerPoint presentation (.pptx) or PDF presentation (.pdf) to WorshipTools Presenter:
+        1. Renders PDF/PPTX slides into JPEG images via render_presentation_to_images().
+        2. Uploads slide images (+ optional PPTX source) and registers in Firestore via
+           upload_media_presentation_images().
+        """
+        is_pdf = name.lower().endswith(".pdf") or pptx_bytes.startswith(b"%PDF-")
+        slide_images = self.render_presentation_to_images(name=name, pptx_bytes=pptx_bytes)
+        slide_notes_list = [] if is_pdf else self._extract_pptx_slide_notes(pptx_bytes)
+        return self.upload_media_presentation_images(
+            name=name,
+            slide_images=slide_images,
+            media_id=media_id,
+            overwrite=overwrite,
+            slide_notes_list=slide_notes_list,
+            source_bytes=pptx_bytes,
+            is_pdf=is_pdf,
+        )
 
     def upload_file(self, filename: str, file_bytes: bytes, destination_path: str = None, content_type: str = "application/octet-stream") -> str:
         """

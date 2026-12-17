@@ -1,0 +1,301 @@
+{
+  "name": "Canva Static Ads Overlays (Transparent PNG)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "canva-static-ads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "static-ads-webhook",
+      "name": "Static Ads Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "canva-static-ads"
+    },
+    {
+      "parameters": {
+        "jsCode": "const FALLBACK_PORTAL_SECRET = '';\nconst FALLBACK_STATIC_ADS_DESIGN_ID = ''; // Set CANVA_STATIC_ADS_DESIGN_ID in n8n env or paste here\nfunction readEnv(name, fallback = '') {\n  try { if (typeof $env !== 'undefined' && $env && $env[name] !== undefined && $env[name] !== null) return String($env[name]); } catch (e) {}\n  try { if (typeof process !== 'undefined' && process.env && process.env[name] !== undefined) return String(process.env[name]); } catch (e) {}\n  return fallback;\n}\nconst req = $input.first().json || {};\nconst headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v || '')]));\nconst query = req.query || {};\nconst secret = readEnv('PORTAL_N8N_SECRET', FALLBACK_PORTAL_SECRET).trim();\nif (secret && headers['x-portal-secret'] !== secret) {\n  return [{ json: { ok: false, statusCode: 401, error: 'Unauthorized: invalid X-Portal-Secret' } }];\n}\nconst rawDesign = String(query.design_id || query.designId || readEnv('CANVA_STATIC_ADS_DESIGN_ID', FALLBACK_STATIC_ADS_DESIGN_ID)).trim();\nconst m = rawDesign.match(/canva\\.com\\/design\\/([A-Za-z0-9_-]+)/i);\nconst designId = m ? m[1] : rawDesign;\nif (!designId) {\n  return [{ json: { ok: false, statusCode: 400, error: 'Missing CANVA_STATIC_ADS_DESIGN_ID env var or ?design_id= parameter' } }];\n}\nreturn [{ json: { ok: true, designId } }];"
+      },
+      "id": "static-ads-auth",
+      "name": "Verify Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "ok-cond",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "static-ads-if",
+      "name": "Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        460,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 401 }}"
+        }
+      },
+      "id": "static-ads-err",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        680,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.canva.com/rest/v1/exports",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ design_id: $json.designId, format: { type: 'png', export_quality: 'pro', transparent_background: true, lossless: true } }) }}",
+        "options": {}
+      },
+      "id": "static-ads-export-create",
+      "name": "Create Transparent PNG Export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "seconds"
+      },
+      "id": "static-ads-wait",
+      "name": "Wait Export",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        900,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://api.canva.com/rest/v1/exports/' + $('Create Transparent PNG Export').first().json.job.id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "canvaOAuth2Api",
+        "options": {}
+      },
+      "id": "static-ads-export-get",
+      "name": "Get PNG Export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "pending-cond",
+              "leftValue": "={{ $json.job.status }}",
+              "rightValue": "in_progress",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "static-ads-pending",
+      "name": "Export Pending?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $input.first().json.job || {};\nif (job.status !== 'success') throw new Error('Canva transparent PNG export failed: ' + (job.error?.message || job.status));\nconst urls = Array.isArray(job.urls) ? job.urls : [];\nconst designId = $('Verify Request').first().json.designId;\nreturn [{ json: { success: true, design_id: designId, count: urls.length, urls: urls.map((url, i) => ({ name: 'social_' + String(i + 1).padStart(2, '0') + '.png', url })) } }];"
+      },
+      "id": "static-ads-format",
+      "name": "Format Overlay URLs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "static-ads-respond",
+      "name": "Respond Overlays",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1780,
+        -40
+      ]
+    }
+  ],
+  "connections": {
+    "Static Ads Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Request": {
+      "main": [
+        [
+          {
+            "node": "Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Create Transparent PNG Export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Transparent PNG Export": {
+      "main": [
+        [
+          {
+            "node": "Wait Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Export": {
+      "main": [
+        [
+          {
+            "node": "Get PNG Export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get PNG Export": {
+      "main": [
+        [
+          {
+            "node": "Export Pending?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Export Pending?": {
+      "main": [
+        [
+          {
+            "node": "Wait Export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Overlay URLs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Overlay URLs": {
+      "main": [
+        [
+          {
+            "node": "Respond Overlays",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

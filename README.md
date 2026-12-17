@@ -284,7 +284,19 @@ curl -X POST http://localhost:5000/api/upload-urls \
 - **`GET /api/worshiptools/cuelists`**: Listet anstehende Gottesdienste/Cuelists (`?include_past=1`, `?rows=50`) für Dropdowns & Auto-Matching.
 - **`GET /api/storage/stats`**: Liefert aktuellen Cloud-Speicherverbrauch, Quota und `percent_used`.
 
-#### 4. Eingebautes Team-Web-Portal (Zero-Config ohne Canva Enterprise)
+#### 4. Dynamischer Werbefolien-Builder (ChurchTools Events + transparente Canva-PNG-Overlays)
+Erstellt automatisch 1920×1080-Werbefolien als reguläre WorshipTools-Presenter-Präsentation (`Werbung_*.pdf`, offline-sicher mit 8 s Auto-Advance & Loop):
+- **Hintergrund:** Verwendet die logo-freie Hintergrund-Seite (`role: "ads_background"` / Dateiname `AdsBg_*`), alternativ den zuletzt gespeicherten Hintergrund, die `Clear`-Folie (optional mit Eck-Retusche über `clear_corner_retouch: true`) oder einen Standard-Verlauf. Helligkeit wird automatisch gemessen (dunkles vs. helles Glassmorphism-Theme).
+- **ChurchTools-Events:** Übersichtsfolie(n) *„Nächste Termine“* + Detail-Folien für Events mit Bild/Beschreibung/Link (1:1-Flyer unbeschnitten + QR-Code). Externe iCal-Abos und interne Termine werden standardmäßig ausgeblendet.
+- **Statische Social-Folien (Website, WhatsApp, Instagram):** Transparente PNG-Overlays aus einem separaten Canva-Design werden via Alpha-Compositing direkt auf den aktuellen Sonntags-Hintergrund gelegt.
+- **Endpunkte:**
+  - `GET /api/ads/events` – gefilterte ChurchTools-Termine (`?days_ahead=21`, `?calendars=Gottesdienst,Jugend`, `?service_date=YYYY-MM-DD`).
+  - `GET /api/ads/preview` – HTML-Vorschaugalerie (`?format=json` für Metadaten, `?slide=1` für einzelnes JPEG, `?refresh=1` für frische Overlays).
+  - `POST /api/ads/generate` – erzeugt die `Werbung`-Präsentation unabhängig von Canva und trägt sie optional direkt in die passende Cuelist ein.
+  - `GET / POST / DELETE /api/ads/overlays` – verwaltet lokale Fallback-PNG-Overlays in `<data_dir>/ads_overlays/`.
+- **`POST /api/upload-urls` Modus (`ads_mode`):** `"canva"` (Standard, unverändert), `"churchtools"` (CT + Overlays) oder `"hybrid"` (Canva-Sonderfolien + CT + Overlays).
+
+#### 5. Eingebautes Team-Web-Portal (Zero-Config ohne Canva Enterprise)
 - **`GET /canva`** (Alias: **`GET /portal`**): Responsives Browser-Portal für das Medienteam (Canva-Ordnerbrowser, Gottesdienst- & YouTube-Stream-Auto-Matching, 8 s Werbung-Auto-Advance + Loop, One-Click „Alles veröffentlichen“).
 - **`GET /canva/privacy`** & **`GET /canva/terms`**: Zweisprachige Datenschutzerklärung & Nutzungsbedingungen (DE/EN) für die Canva App Marketplace Einreichung.
 - Konfigurierbar über `PORTAL_ACCESS_CODE` (fällt auf `SYNC_API_KEY` zurück), `N8N_WEBHOOK_BASE_URL` und `PORTAL_N8N_SECRET` (`X-Portal-Secret`).
@@ -292,7 +304,8 @@ curl -X POST http://localhost:5000/api/upload-urls \
 ---
 
 ### Ready-to-Import n8n-Workflows (`n8n/`)
-- [`n8n/canva-service-publisher.json`](n8n/canva-service-publisher.json): Team-fähige Auth (`CANVA_ALLOWED_BRAND_IDS`, `CANVA_TEAM_ACCESS_CODE`, `PORTAL_N8N_SECRET`), Webhooks `GET /webhook/canva-context` und `GET /webhook/canva-designs` (Ordner-IDs per `CANVA_FOLDER_1_ID` / `CANVA_FOLDER_2_ID`), expliziter PDF-Export mit Polling-Loop, kombinierte Veröffentlichung (WorshipTools + Cuelist + 8 s Loop + optionales YouTube-Thumbnail).
+- [`n8n/canva-service-publisher.json`](n8n/canva-service-publisher.json): Team-fähige Auth (`CANVA_ALLOWED_BRAND_IDS`, `CANVA_TEAM_ACCESS_CODE`, `PORTAL_N8N_SECRET`), Webhooks `GET /webhook/canva-context` und `GET /webhook/canva-designs` (Ordner-IDs per `CANVA_FOLDER_1_ID` / `CANVA_FOLDER_2_ID`), expliziter PDF-Export mit Polling-Loop, kombinierte Veröffentlichung (WorshipTools + Cuelist + 8 s Loop + optionales YouTube-Thumbnail). Unterstützt optional `ads_mode` (`canva` / `churchtools` / `hybrid` bzw. `ADS_DEFAULT_MODE`): ab `churchtools`/`hybrid` wird Seite 4 als logo-freier `ads_background` (`AdsBg_*.png`) übergeben und Seiten ab 5 im Modus `hybrid` als Canva-Sonderfolien exportiert.
+- [`n8n/canva-static-ads-overlays.json`](n8n/canva-static-ads-overlays.json): Exportiert ein separates Canva-Design (`CANVA_STATIC_ADS_DESIGN_ID`) mit Social-/Info-Folien als **transparente PNGs** (`transparent_background: true`) über `GET /webhook/canva-static-ads`.
 - [`n8n/canva-media-uploader-starter.json`](n8n/canva-media-uploader-starter.json): Universelle Starter-Vorlage für andere Teams, um Canva-Designs einfach als **Bilder (PNG)**, **PDF** oder **einzelne Seite** in die WorshipTools-Mediathek hochzuladen — optional direkt in eine wählbare Ablauf-Gruppe (`cuelist_mode: "append"`). Nutzt das Server-Driven-UI-Schema (`ui` in `/webhook/canva-context`), ganz ohne eigenes Canva-App-Build.
 - [`n8n/canva-custom-app-blueprint.json`](n8n/canva-custom-app-blueprint.json): Minimaler Blueprint für eigene Canva-Apps komplett in n8n (zeigt alle Feldtypen `text`, `textarea`, `number`, `select`, `segmented`, `checkbox`, `switch`, `info`, `section`, `showWhen` und Action-Routing über `POST /webhook/canva-action`). Schema-Dokumentation: [`N8N_APP_BUILDER.md`](https://github.com/thetechnikfreak/canva-app-worshiptools/blob/main/N8N_APP_BUILDER.md).
 - [`n8n/worshiptools-autofill-fixed.json`](n8n/worshiptools-autofill-fixed.json): Behobene Version des Autofill-Workflows (`\\n`-Syntaxfehler in `Canva Autofill (Gottesdienst)`, `Skip - No Subtitle` zurück an `Loop Over Services` statt Deadlock, `No New Services` NoOp statt `Stop and Error`).

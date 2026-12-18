@@ -75,6 +75,8 @@ DEFAULT_ADS_CONFIG: Dict[str, Any] = {
     "service_calendar_name": "Gottesdienst",
 }
 
+_BUNDLED_ANTON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Anton-Regular.ttf")
+
 _FONT_CANDIDATES: Dict[str, List[str]] = {
     "regular": [
         "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
@@ -89,6 +91,10 @@ _FONT_CANDIDATES: Dict[str, List[str]] = {
         r"C:\Windows\Fonts\calibri.ttf",
     ],
     "bold": [
+        _BUNDLED_ANTON,
+        "/usr/share/fonts/truetype/anton/Anton-Regular.ttf",
+        "/app/fonts/Anton-Regular.ttf",
+        r"C:\Windows\Fonts\Anton-Regular.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
         "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
         "/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf",
@@ -101,6 +107,10 @@ _FONT_CANDIDATES: Dict[str, List[str]] = {
         r"C:\Windows\Fonts\calibrib.ttf",
     ],
     "black": [
+        _BUNDLED_ANTON,
+        "/usr/share/fonts/truetype/anton/Anton-Regular.ttf",
+        "/app/fonts/Anton-Regular.ttf",
+        r"C:\Windows\Fonts\Anton-Regular.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Black.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
         "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Black.ttf",
@@ -653,39 +663,6 @@ def _fit_thumbnail(img_bytes: bytes, size: int, focus: Tuple[float, float] = (0.
         return None
 
 
-def _draw_badge(
-    canvas: Image.Image,
-    x: int,
-    y: int,
-    text: str,
-    font: Any,
-    fill_rgba: Tuple[int, int, int, int],
-    border_rgba: Tuple[int, int, int, int],
-    text_rgba: Tuple[int, int, int, int],
-    dot_rgb: Optional[Tuple[int, int, int]] = None,
-) -> int:
-    """Draw a translucent rounded pill badge using proper alpha compositing and return its width."""
-    measure = ImageDraw.Draw(canvas)
-    bbox = measure.textbbox((0, 0), text, font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    pad_x = 18
-    pad_y = 9
-    dot_space = 20 if dot_rgb else 0
-    bw = int(tw + pad_x * 2 + dot_space)
-    bh = int(max(40, th + pad_y * 2))
-    layer = Image.new("RGBA", (bw + 4, bh + 4), (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    ld.rounded_rectangle((1, 1, bw + 1, bh + 1), radius=bh // 2, fill=fill_rgba, outline=border_rgba, width=2)
-    tx = 1 + pad_x + dot_space
-    if dot_rgb:
-        dy = 1 + bh // 2
-        ld.ellipse((1 + pad_x, dy - 6, 1 + pad_x + 12, dy + 6), fill=(*dot_rgb, 255))
-    ty = 1 + (bh - th) // 2 - bbox[1]
-    ld.text((tx, ty), text, font=font, fill=text_rgba)
-    canvas.alpha_composite(layer, (x, y))
-    return bw
-
-
 def render_overview_slides(
     bg_img: Image.Image,
     theme: Dict[str, Any],
@@ -718,15 +695,15 @@ def render_overview_slides(
         draw = ImageDraw.Draw(canvas, "RGBA")
 
         # Header eyebrow + title
-        f_eyebrow = fonts.get(24, "bold")
-        f_title = fonts.get(64, "black")
-        f_meta = fonts.get(26, "regular")
+        f_eyebrow = fonts.get(26, "bold")
+        f_title = fonts.get(74, "black")
+        f_meta = fonts.get(28, "bold")
 
         draw.rounded_rectangle((margin_x, 66, margin_x + 42, 72), radius=3, fill=(*theme["accent"], 255))
-        draw.text((margin_x + 56, 54), eyebrow, font=f_eyebrow, fill=(*theme["accent"], 255))
-        draw.text((margin_x, 90), title_text, font=f_title, fill=theme["text_primary"])
+        draw.text((margin_x + 56, 48), eyebrow, font=f_eyebrow, fill=(*theme["accent"], 255))
+        draw.text((margin_x, 82), title_text, font=f_title, fill=theme["text_primary"])
 
-        # Right-aligned page indicator / date window
+        # Right-aligned page indicator / date window (plain text, no pill badge)
         right_parts = []
         if window_label:
             right_parts.append(window_label)
@@ -735,18 +712,8 @@ def render_overview_slides(
         if right_parts:
             meta_text = "   ·   ".join(right_parts)
             mw = _text_width(draw, meta_text, f_meta)
-            pill_w = int(mw) + 44
-            px0 = SLIDE_WIDTH - margin_x - pill_w
-            draw.rounded_rectangle(
-                (px0, 102, px0 + pill_w, 152),
-                radius=25,
-                fill=theme["pill_bg"],
-                outline=theme["card_border"],
-                width=2,
-            )
-            mb = draw.textbbox((0, 0), meta_text, font=f_meta)
             draw.text(
-                (px0 + 22, 102 + (50 - (mb[3] - mb[1])) // 2 - mb[1]),
+                (SLIDE_WIDTH - margin_x - mw, 114),
                 meta_text,
                 font=f_meta,
                 fill=theme["text_secondary"],
@@ -762,11 +729,10 @@ def render_overview_slides(
         total_cards_h = card_h * n_rows + gap * max(0, n_rows - 1)
         start_y = list_top + (available_h - total_cards_h) // 2 if n_rows <= 3 else list_top
 
-        f_date = fonts.get(34, "black")
+        f_date = fonts.get(38, "black")
         f_time = fonts.get(25, "regular")
-        f_event_title = fonts.get(36, "bold")
+        f_event_title = fonts.get(40, "bold")
         f_event_sub = fonts.get(24, "regular")
-        f_badge = fonts.get(21, "bold")
 
         for row_idx, ev in enumerate(chunk):
             cy0 = start_y + row_idx * (card_h + gap)
@@ -790,15 +756,15 @@ def render_overview_slides(
             time_str = format_event_time_label(ev, tz_name)
             date_col_x = cx0 + 40
             date_col_w = 230
-            draw.text((date_col_x, cy0 + card_h // 2 - 36), date_str, font=f_date, fill=theme["text_primary"])
-            draw.text((date_col_x, cy0 + card_h // 2 + 8), time_str, font=f_time, fill=theme["text_secondary"])
+            draw.text((date_col_x, cy0 + card_h // 2 - 42), date_str, font=f_date, fill=theme["text_primary"])
+            draw.text((date_col_x, cy0 + card_h // 2 + 12), time_str, font=f_time, fill=theme["text_secondary"])
 
             # Vertical hairline divider
             div_x = date_col_x + date_col_w + 18
             draw.line([(div_x, cy0 + 26), (div_x, cy1 - 26)], fill=theme["divider"], width=2)
 
-            # Right accessory: thumbnail if cached, otherwise calendar badge
-            right_reserve = 34
+            # Right accessory: thumbnail if cached (no pill badges)
+            right_reserve = 38
             img_url = ev.get("image_url")
             thumb_img = None
             if img_url and image_cache and image_cache.get(img_url):
@@ -813,17 +779,6 @@ def render_overview_slides(
                 ty = cy0 + (card_h - thumb_img.height) // 2
                 canvas.alpha_composite(thumb_img, (tx, ty))
                 right_reserve = thumb_img.width + 52
-            elif ev.get("calendar_name"):
-                cal_label = ev["calendar_name"]
-                cal_w = int(_text_width(draw, cal_label, f_badge)) + 56
-                bx = cx1 - 30 - cal_w
-                by = cy0 + (card_h - 40) // 2
-                _draw_badge(
-                    canvas, bx, by, cal_label, f_badge,
-                    theme["badge_fill"], theme["badge_border"], theme["text_secondary"],
-                    dot_rgb=accent_rgb,
-                )
-                right_reserve = cal_w + 62
                 draw = ImageDraw.Draw(canvas, "RGBA")
 
             # Title & subtitle/location
@@ -839,8 +794,8 @@ def render_overview_slides(
             sub_lines = wrap_text(draw, sub_text, f_event_sub, text_max_w, max_lines=1) if sub_text else []
 
             if sub_lines:
-                draw.text((text_x, cy0 + card_h // 2 - 38), title_lines[0], font=f_event_title, fill=theme["text_primary"])
-                draw.text((text_x, cy0 + card_h // 2 + 10), sub_lines[0], font=f_event_sub, fill=theme["text_secondary"])
+                draw.text((text_x, cy0 + card_h // 2 - 44), title_lines[0], font=f_event_title, fill=theme["text_primary"])
+                draw.text((text_x, cy0 + card_h // 2 + 12), sub_lines[0], font=f_event_sub, fill=theme["text_secondary"])
             else:
                 tb = draw.textbbox((0, 0), title_lines[0], font=f_event_title)
                 draw.text(
@@ -921,23 +876,20 @@ def render_detail_slide(
         qr_bottom_reserve = 0
 
     draw = ImageDraw.Draw(canvas, "RGBA")
-    y = card_box[1] + 56
+    y = card_box[1] + 54
 
-    # Calendar pill badge
-    cal_name = str(event.get("calendar_name") or "Veranstaltung").strip()
-    _draw_badge(
-        canvas, tx, y, cal_name.upper(), fonts.get(21, "bold"),
-        theme["badge_fill"], theme["badge_border"], theme["text_secondary"],
-        dot_rgb=accent_rgb,
-    )
-    draw = ImageDraw.Draw(canvas, "RGBA")
-    y += 66
+    # Calendar eyebrow label (no pill badge)
+    cal_name = str(event.get("calendar_name") or "").strip()
+    if cal_name:
+        draw.rounded_rectangle((tx, y + 12, tx + 34, y + 17), radius=2, fill=(*accent_rgb, 255))
+        draw.text((tx + 46, y), cal_name.upper(), font=fonts.get(25, "bold"), fill=(*accent_rgb, 255))
+        y += 46
 
     # Auto-sized title (up to 2 lines)
-    title_font = fonts.get(62, "black") if poster is None else fonts.get(56, "black")
+    title_font = fonts.get(68, "black") if poster is None else fonts.get(60, "black")
     title_lines = wrap_text(draw, title_text, title_font, inner_w, max_lines=2)
     if len(title_lines) > 2 or (title_lines and title_lines[-1].endswith("…")):
-        title_font = fonts.get(46, "black")
+        title_font = fonts.get(50, "black")
         title_lines = wrap_text(draw, title_text, title_font, inner_w, max_lines=2)
 
     title_line_h = int(getattr(title_font, "size", 52) * 1.15)
@@ -960,15 +912,15 @@ def render_detail_slide(
     # Date & time row
     f_info = fonts.get(28, "bold")
     if dt_label:
-        _draw_calendar_icon(draw, tx, y + 3, 28, (*accent_rgb, 255))
+        _draw_calendar_icon(draw, tx, y + 7, 26, (*accent_rgb, 255))
         draw.text((tx + 44, y), dt_label, font=f_info, fill=theme["text_primary"])
-        y += 46
+        y += 48
 
     # Location row
     if loc_label:
         f_loc = fonts.get(26, "regular")
         loc_lines = wrap_text(draw, loc_label, f_loc, inner_w - 44, max_lines=2)
-        _draw_pin_icon(draw, tx, y + 3, 28, (*accent_rgb, 255))
+        _draw_pin_icon(draw, tx, y + 5, 26, (*accent_rgb, 255))
         for i, line in enumerate(loc_lines):
             draw.text((tx + 44, y), line, font=f_loc, fill=theme["text_secondary"])
             y += 36 if i < len(loc_lines) - 1 else 46
@@ -999,8 +951,8 @@ def render_detail_slide(
             canvas.alpha_composite(qr_img, (qx + pad, qy + pad))
             draw = ImageDraw.Draw(canvas, "RGBA")
             lx = qx + qr_size + pad * 2 + 28
-            draw.text((lx, qy + 34), "Mehr Infos & Anmeldung", font=fonts.get(26, "bold"), fill=theme["text_primary"])
-            draw.text((lx, qy + 72), _short_url_label(link), font=fonts.get(22, "regular"), fill=theme["text_muted"])
+            draw.text((lx, qy + 30), "Mehr Infos & Anmeldung", font=fonts.get(28, "bold"), fill=theme["text_primary"])
+            draw.text((lx, qy + 78), _short_url_label(link), font=fonts.get(22, "regular"), fill=theme["text_muted"])
         else:
             pad = 16
             panel_w = qr_size + pad * 2

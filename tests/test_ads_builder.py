@@ -323,6 +323,25 @@ def test_clear_corner_retouch_and_custom_slide_order():
     assert result.labels[2] == "Canva Folie 1"
     assert result.labels[3] == "Event: Testevent"
     assert result.stats["total_slides"] == 4
+    assert result.stats["background_blur_radius"] == 24.0
+
+
+def test_background_blur_smooths_textured_background():
+    # High-contrast checkerboard pattern should smooth into midtones when blurred
+    textured = Image.new("RGB", (1920, 1080), (20, 40, 30))
+    td = ImageDraw.Draw(textured)
+    for x in range(0, 1920, 40):
+        for y in range(0, 1080, 40):
+            if ((x // 40) + (y // 40)) % 2 == 0:
+                td.rectangle((x, y, x + 39, y + 39), fill=(220, 240, 230))
+    raw_bytes = _png_bytes(textured)
+
+    sharp_bg = prepare_background(raw_bytes, blur_radius=0)
+    blurred_bg = prepare_background(raw_bytes, blur_radius=24)
+
+    # Interior checker cell (420,420) drops from bright ~220 toward midtone ~120 when blurred
+    assert sharp_bg.getpixel((420, 420))[0] > 200
+    assert 95 <= blurred_bg.getpixel((420, 420))[0] <= 155
 
 
 # ---------------------------------------------------------------------------

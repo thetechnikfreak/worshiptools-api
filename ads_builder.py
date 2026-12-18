@@ -70,6 +70,7 @@ DEFAULT_ADS_CONFIG: Dict[str, Any] = {
     "overlay_dir": "",
     "clear_corner_retouch": False,
     "logo_mask_box": [0.84, 0.80, 1.0, 1.0],
+    "background_blur_radius": 24,
     "timezone": "Europe/Berlin",
     "default_theme": "dark",
     "service_calendar_name": "Gottesdienst",
@@ -383,8 +384,9 @@ def prepare_background(
     clear_corner_retouch: bool = False,
     logo_mask_box: Optional[List[float]] = None,
     default_theme: str = "dark",
+    blur_radius: float = DEFAULT_ADS_CONFIG["background_blur_radius"],
 ) -> Image.Image:
-    """Load and cover-crop the Sunday background image to 1920x1080 RGB."""
+    """Load, cover-crop, and optionally soft-blur the Sunday background image to 1920x1080 RGB."""
     if background_bytes:
         try:
             with Image.open(io.BytesIO(background_bytes)) as raw:
@@ -402,6 +404,10 @@ def prepare_background(
 
     if is_clear_fallback and clear_corner_retouch and background_bytes:
         bg = _retouch_corner_logo(bg, logo_mask_box or DEFAULT_ADS_CONFIG["logo_mask_box"])
+
+    radius = max(0.0, float(blur_radius or 0.0))
+    if radius > 0.0:
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=radius))
     return bg
 
 
@@ -1412,12 +1418,18 @@ class AdsSlideBuilder:
         if config and "timezone" in config:
             cfg["timezone"] = config["timezone"]
 
+        try:
+            blur_radius = max(0.0, float(cfg.get("background_blur_radius", DEFAULT_ADS_CONFIG["background_blur_radius"])))
+        except (TypeError, ValueError):
+            blur_radius = float(DEFAULT_ADS_CONFIG["background_blur_radius"])
+
         bg_img = prepare_background(
             background_bytes=background_bytes,
             is_clear_fallback=is_clear_fallback,
             clear_corner_retouch=bool(cfg.get("clear_corner_retouch", False)),
             logo_mask_box=cfg.get("logo_mask_box"),
             default_theme=default_theme or str(cfg.get("default_theme") or "dark"),
+            blur_radius=blur_radius,
         )
         theme = analyze_background_theme(bg_img)
 
@@ -1508,6 +1520,7 @@ class AdsSlideBuilder:
             "events_included": len(events),
             "theme": theme["name"],
             "background_luminance": theme["luminance"],
+            "background_blur_radius": blur_radius,
             "background_is_clear_fallback": bool(is_clear_fallback),
             "background_used_default": background_bytes is None,
         }

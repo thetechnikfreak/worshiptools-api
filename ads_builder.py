@@ -406,42 +406,51 @@ def prepare_background(
 
 
 def analyze_background_theme(bg_img: Image.Image) -> Dict[str, Any]:
-    """Select an accessible light-on-dark or dark-on-light palette based on background luminance."""
+    """Select a background-harmonized light-on-dark or dark-on-light palette without clashing colors."""
     sample = bg_img.crop((120, 100, SLIDE_WIDTH - 120, SLIDE_HEIGHT - 100)).resize((64, 36)).convert("RGB")
     pixels = list(sample.get_flattened_data()) if hasattr(sample, "get_flattened_data") else list(sample.getdata())
-    avg_lum = sum(0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in pixels) / max(len(pixels), 1)
+    n_px = max(len(pixels), 1)
+    avg_r = sum(r for r, _, _ in pixels) / n_px
+    avg_g = sum(g for _, g, _ in pixels) / n_px
+    avg_b = sum(b for _, _, b in pixels) / n_px
+    avg_lum = 0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b
     is_dark = avg_lum < 140.0
 
     if is_dark:
+        # Tint frosted glass subtly from the background's own hue so cards belong to the slide
+        card_r = max(10, min(48, int(round(avg_r * 0.42))))
+        card_g = max(12, min(48, int(round(avg_g * 0.42))))
+        card_b = max(12, min(48, int(round(avg_b * 0.42))))
+        accent_r = min(255, int(round(avg_r * 0.28 + 185)))
+        accent_g = min(255, int(round(avg_g * 0.28 + 185)))
+        accent_b = min(255, int(round(avg_b * 0.28 + 185)))
         return {
             "name": "dark",
             "luminance": round(avg_lum, 1),
-            "scrim": (8, 12, 22, 108),
-            "card_fill": (15, 23, 42, 178),
-            "card_border": (255, 255, 255, 48),
-            "text_primary": (248, 250, 252, 255),
-            "text_secondary": (203, 213, 225, 255),
-            "text_muted": (148, 163, 184, 255),
-            "accent": (56, 189, 248),
-            "badge_fill": (255, 255, 255, 28),
-            "badge_border": (255, 255, 255, 58),
-            "divider": (255, 255, 255, 36),
-            "pill_bg": (15, 23, 42, 145),
+            "scrim": (0, 0, 0, 28),
+            "card_fill": (card_r, card_g, card_b, 170),
+            "card_border": (255, 255, 255, 44),
+            "text_primary": (250, 251, 252, 255),
+            "text_secondary": (218, 224, 230, 255),
+            "text_muted": (176, 184, 192, 255),
+            "accent": (accent_r, accent_g, accent_b),
+            "divider": (255, 255, 255, 38),
         }
+
+    accent_r = max(20, int(round(avg_r * 0.25)))
+    accent_g = max(24, int(round(avg_g * 0.25)))
+    accent_b = max(28, int(round(avg_b * 0.25)))
     return {
         "name": "light",
         "luminance": round(avg_lum, 1),
-        "scrim": (255, 255, 255, 86),
-        "card_fill": (255, 255, 255, 206),
+        "scrim": (255, 255, 255, 44),
+        "card_fill": (255, 255, 255, 200),
         "card_border": (15, 23, 42, 28),
-        "text_primary": (15, 23, 42, 255),
-        "text_secondary": (51, 65, 85, 255),
-        "text_muted": (100, 116, 139, 255),
-        "accent": (79, 70, 229),
-        "badge_fill": (15, 23, 42, 14),
-        "badge_border": (15, 23, 42, 30),
+        "text_primary": (18, 22, 28, 255),
+        "text_secondary": (64, 72, 82, 255),
+        "text_muted": (110, 118, 128, 255),
+        "accent": (accent_r, accent_g, accent_b),
         "divider": (15, 23, 42, 26),
-        "pill_bg": (255, 255, 255, 195),
     }
 
 
@@ -514,6 +523,27 @@ def wrap_text(
             last = last[:-1].rstrip()
         lines[-1] = (last + "…") if last else "…"
     return lines[:max_lines]
+
+
+def _draw_alpha_line(
+    canvas: Image.Image,
+    xy: List[Tuple[int, int]],
+    fill: Tuple[int, int, int, int],
+    width: int = 2,
+) -> None:
+    """Alpha-composite a soft translucent line cleanly onto an RGBA canvas."""
+    x0, y0 = xy[0]
+    x1, y1 = xy[1]
+    pad = max(4, width + 2)
+    lx0 = max(0, min(x0, x1) - pad)
+    ly0 = max(0, min(y0, y1) - pad)
+    lx1 = min(canvas.width, max(x0, x1) + pad)
+    ly1 = min(canvas.height, max(y0, y1) + pad)
+    if lx1 <= lx0 or ly1 <= ly0:
+        return
+    layer = Image.new("RGBA", (lx1 - lx0, ly1 - ly0), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).line([(x0 - lx0, y0 - ly0), (x1 - lx0, y1 - ly0)], fill=fill, width=width)
+    canvas.alpha_composite(layer, (lx0, ly0))
 
 
 def _draw_frosted_card(
@@ -678,7 +708,6 @@ def render_overview_slides(
     tz_name = str(config.get("timezone") or "Europe/Berlin")
     per_slide = max(1, min(6, int(config.get("overview_max_per_slide", 5))))
     max_slides = max(1, int(config.get("overview_max_slides", 3)))
-    eyebrow = str(config.get("overview_eyebrow") or "TERMINE").upper()
     title_text = str(config.get("overview_title") or "Nächste Termine")
 
     chunks = [events[i:i + per_slide] for i in range(0, len(events), per_slide)][:max_slides]
@@ -694,16 +723,12 @@ def render_overview_slides(
         canvas = Image.alpha_composite(canvas, scrim)
         draw = ImageDraw.Draw(canvas, "RGBA")
 
-        # Header eyebrow + title
-        f_eyebrow = fonts.get(26, "bold")
-        f_title = fonts.get(74, "black")
-        f_meta = fonts.get(28, "bold")
+        # Clean header (no blue eyebrow)
+        f_title = fonts.get(84, "black")
+        f_meta = fonts.get(32, "bold")
+        draw.text((margin_x, 66), title_text, font=f_title, fill=theme["text_primary"])
 
-        draw.rounded_rectangle((margin_x, 66, margin_x + 42, 72), radius=3, fill=(*theme["accent"], 255))
-        draw.text((margin_x + 56, 48), eyebrow, font=f_eyebrow, fill=(*theme["accent"], 255))
-        draw.text((margin_x, 82), title_text, font=f_title, fill=theme["text_primary"])
-
-        # Right-aligned page indicator / date window (plain text, no pill badge)
+        # Right-aligned date window / page counter
         right_parts = []
         if window_label:
             right_parts.append(window_label)
@@ -716,74 +741,119 @@ def render_overview_slides(
                 (SLIDE_WIDTH - margin_x - mw, 114),
                 meta_text,
                 font=f_meta,
-                fill=theme["text_secondary"],
+                fill=theme["text_muted"],
             )
 
-        # Event cards
-        list_top = 200
-        bottom_limit = SLIDE_HEIGHT - 68
-        available_h = bottom_limit - list_top
-        gap = 20
-        n_rows = len(chunk)
-        card_h = min(158, max(124, (available_h - gap * max(0, n_rows - 1)) // max(1, n_rows)))
-        total_cards_h = card_h * n_rows + gap * max(0, n_rows - 1)
-        start_y = list_top + (available_h - total_cards_h) // 2 if n_rows <= 3 else list_top
+        # Subtle header underline
+        _draw_alpha_line(canvas, [(margin_x, 186), (margin_x + content_w, 186)], fill=theme["divider"], width=2)
+        draw = ImageDraw.Draw(canvas, "RGBA")
 
-        f_date = fonts.get(38, "black")
-        f_time = fonts.get(25, "regular")
-        f_event_title = fonts.get(40, "bold")
-        f_event_sub = fonts.get(24, "regular")
+        # Dynamic card proportions based on how many rows appear on this slide
+        list_top = 224
+        bottom_limit = SLIDE_HEIGHT - 84
+        available_h = bottom_limit - list_top
+        n_rows = len(chunk)
+
+        if n_rows == 1:
+            card_h = 370
+            gap = 0
+            f_date = fonts.get(58, "black")
+            f_time = fonts.get(30, "regular")
+            f_event_title = fonts.get(66, "bold")
+            f_event_sub = fonts.get(30, "regular")
+            f_desc = fonts.get(26, "regular")
+            date_col_w = 270
+            radius = 32
+        elif n_rows == 2:
+            card_h = 250
+            gap = 32
+            f_date = fonts.get(48, "black")
+            f_time = fonts.get(27, "regular")
+            f_event_title = fonts.get(52, "bold")
+            f_event_sub = fonts.get(27, "regular")
+            f_desc = fonts.get(24, "regular")
+            date_col_w = 250
+            radius = 28
+        elif n_rows == 3:
+            card_h = 200
+            gap = 24
+            f_date = fonts.get(42, "black")
+            f_time = fonts.get(25, "regular")
+            f_event_title = fonts.get(44, "bold")
+            f_event_sub = fonts.get(25, "regular")
+            f_desc = None
+            date_col_w = 236
+            radius = 26
+        else:
+            gap = 18
+            card_h = min(158, max(124, (available_h - gap * max(0, n_rows - 1)) // max(1, n_rows)))
+            f_date = fonts.get(38, "black")
+            f_time = fonts.get(24, "regular")
+            f_event_title = fonts.get(40, "bold")
+            f_event_sub = fonts.get(24, "regular")
+            f_desc = None
+            date_col_w = 228
+            radius = 24
+
+        total_cards_h = card_h * n_rows + gap * max(0, n_rows - 1)
+        start_y = list_top + max(0, (available_h - total_cards_h) // 2) if n_rows <= 3 else list_top
 
         for row_idx, ev in enumerate(chunk):
             cy0 = start_y + row_idx * (card_h + gap)
             cy1 = cy0 + card_h
             cx0, cx1 = margin_x, margin_x + content_w
-            accent_rgb = _parse_accent_color(ev.get("calendar_color"), theme["accent"])
 
             _draw_frosted_card(
                 canvas,
                 bg_img,
                 (cx0, cy0, cx1, cy1),
-                radius=24,
+                radius=radius,
                 fill_rgba=theme["card_fill"],
                 border_rgba=theme["card_border"],
-                accent_bar_rgb=accent_rgb,
+                accent_bar_rgb=None,
             )
             draw = ImageDraw.Draw(canvas, "RGBA")
 
             # Date column
             date_str = format_event_date_short(ev, tz_name)
             time_str = format_event_time_label(ev, tz_name)
-            date_col_x = cx0 + 40
-            date_col_w = 230
-            draw.text((date_col_x, cy0 + card_h // 2 - 42), date_str, font=f_date, fill=theme["text_primary"])
-            draw.text((date_col_x, cy0 + card_h // 2 + 12), time_str, font=f_time, fill=theme["text_secondary"])
+            date_col_x = cx0 + 48
+            db = draw.textbbox((0, 0), date_str, font=f_date)
+            tb_time = draw.textbbox((0, 0), time_str, font=f_time)
+            date_block_h = (db[3] - db[1]) + 14 + (tb_time[3] - tb_time[1])
+            dy = cy0 + (card_h - date_block_h) // 2
+            draw.text((date_col_x, dy - db[1]), date_str, font=f_date, fill=theme["text_primary"])
+            draw.text((date_col_x, dy + (db[3] - db[1]) + 14 - tb_time[1]), time_str, font=f_time, fill=theme["text_secondary"])
 
             # Vertical hairline divider
-            div_x = date_col_x + date_col_w + 18
-            draw.line([(div_x, cy0 + 26), (div_x, cy1 - 26)], fill=theme["divider"], width=2)
+            div_x = date_col_x + date_col_w + 20
+            vpad = max(26, card_h // 6)
+            _draw_alpha_line(canvas, [(div_x, cy0 + vpad), (div_x, cy1 - vpad)], fill=theme["divider"], width=2)
+            draw = ImageDraw.Draw(canvas, "RGBA")
 
-            # Right accessory: thumbnail if cached (no pill badges)
-            right_reserve = 38
+            # Right accessory: thumbnail if cached
+            right_reserve = 48
             img_url = ev.get("image_url")
             thumb_img = None
             if img_url and image_cache and image_cache.get(img_url):
-                thumb_size = card_h - 32
+                thumb_pad = max(18, min(36, card_h // 9))
+                thumb_size = card_h - thumb_pad * 2
                 thumb_img = _fit_thumbnail(
                     image_cache[img_url] or b"",
                     thumb_size,
                     focus=ev.get("image_focus") or (0.5, 0.5),
                 )
             if thumb_img is not None:
-                tx = cx1 - 20 - thumb_img.width
-                ty = cy0 + (card_h - thumb_img.height) // 2
+                thumb_pad = (card_h - thumb_img.height) // 2
+                tx = cx1 - thumb_pad - thumb_img.width
+                ty = cy0 + thumb_pad
                 canvas.alpha_composite(thumb_img, (tx, ty))
-                right_reserve = thumb_img.width + 52
+                right_reserve = thumb_img.width + thumb_pad + 36
                 draw = ImageDraw.Draw(canvas, "RGBA")
 
-            # Title & subtitle/location
-            text_x = div_x + 34
-            text_max_w = max(240, (cx1 - right_reserve) - text_x)
+            # Title, subtitle/location, and optional description preview on 1-2 event hero cards
+            text_x = div_x + 40
+            text_max_w = max(260, (cx1 - right_reserve) - text_x)
             title_lines = wrap_text(draw, ev.get("title") or "Termin", f_event_title, text_max_w, max_lines=1)
             sub_parts = []
             if ev.get("subtitle"):
@@ -793,17 +863,33 @@ def render_overview_slides(
             sub_text = "  ·  ".join(sub_parts)
             sub_lines = wrap_text(draw, sub_text, f_event_sub, text_max_w, max_lines=1) if sub_text else []
 
+            desc_lines: List[str] = []
+            if f_desc is not None and ev.get("description"):
+                desc_lines = wrap_text(draw, ev["description"], f_desc, text_max_w, max_lines=2 if n_rows == 1 else 1)
+
+            # Measure block height to center vertically cleanly
+            et_bbox = draw.textbbox((0, 0), title_lines[0], font=f_event_title)
+            et_h = et_bbox[3] - et_bbox[1]
+            sub_h = 0
             if sub_lines:
-                draw.text((text_x, cy0 + card_h // 2 - 44), title_lines[0], font=f_event_title, fill=theme["text_primary"])
-                draw.text((text_x, cy0 + card_h // 2 + 12), sub_lines[0], font=f_event_sub, fill=theme["text_secondary"])
-            else:
-                tb = draw.textbbox((0, 0), title_lines[0], font=f_event_title)
-                draw.text(
-                    (text_x, cy0 + (card_h - (tb[3] - tb[1])) // 2 - tb[1]),
-                    title_lines[0],
-                    font=f_event_title,
-                    fill=theme["text_primary"],
-                )
+                sb_bbox = draw.textbbox((0, 0), sub_lines[0], font=f_event_sub)
+                sub_h = 12 + (sb_bbox[3] - sb_bbox[1])
+            desc_h = (20 + len(desc_lines) * 34) if desc_lines else 0
+            total_text_h = et_h + sub_h + desc_h
+            ty_cur = cy0 + (card_h - total_text_h) // 2
+
+            draw.text((text_x, ty_cur - et_bbox[1]), title_lines[0], font=f_event_title, fill=theme["text_primary"])
+            ty_cur += et_h
+            if sub_lines:
+                sb_bbox = draw.textbbox((0, 0), sub_lines[0], font=f_event_sub)
+                ty_cur += 12
+                draw.text((text_x, ty_cur - sb_bbox[1]), sub_lines[0], font=f_event_sub, fill=theme["text_secondary"])
+                ty_cur += (sb_bbox[3] - sb_bbox[1])
+            if desc_lines and f_desc is not None:
+                ty_cur += 20
+                for dl in desc_lines:
+                    draw.text((text_x, ty_cur), dl, font=f_desc, fill=theme["text_muted"])
+                    ty_cur += 34
 
         slides_out.append(_image_to_jpeg_tuple(canvas))
 
@@ -817,18 +903,17 @@ def render_detail_slide(
     config: Dict[str, Any],
     event_image_bytes: Optional[bytes] = None,
 ) -> Tuple[bytes, int, int]:
-    """Render an individual event detail slide onto the Sunday background."""
+    """Render an individual event detail slide with content-fitted height and harmonized colors."""
     fonts = FontBook()
     tz_name = str(config.get("timezone") or "Europe/Berlin")
-    accent_rgb = _parse_accent_color(event.get("calendar_color"), theme["accent"])
     poster = _fit_event_poster(event_image_bytes, (720, 720)) if event_image_bytes else None
     link = str(event.get("link") or "").strip()
 
     canvas = bg_img.convert("RGBA")
     canvas = Image.alpha_composite(canvas, Image.new("RGBA", canvas.size, theme["scrim"]))
+    measure = ImageDraw.Draw(canvas, "RGBA")
 
     margin_x = 96
-    card_y0, card_y1 = 112, SLIDE_HEIGHT - 112
     title_text = str(event.get("title") or "Termin").strip()
     subtitle_text = str(event.get("subtitle") or "").strip()
     desc_text = str(event.get("description") or "").strip()
@@ -838,112 +923,135 @@ def render_detail_slide(
     )
 
     if poster is not None:
-        # 2-column layout: frosted glass card on the left, uncropped 720x720 poster on the right
-        card_box = (margin_x, card_y0, 1068, card_y1)
-        _draw_frosted_card(
-            canvas, bg_img, card_box, radius=32,
-            fill_rgba=theme["card_fill"], border_rgba=theme["card_border"],
-            accent_bar_rgb=accent_rgb,
-        )
+        card_x0, card_x1 = margin_x, 1068
+        pad_x_left = 56
+        pad_x_right = 52
+        tx = card_x0 + pad_x_left
+        inner_w = card_x1 - tx - pad_x_right
+        qr_size = 128
+        has_qr = bool(link and qrcode is not None)
+    else:
+        card_x0, card_x1 = margin_x + 48, SLIDE_WIDTH - margin_x - 48
+        pad_x_left = 72
+        tx = card_x0 + pad_x_left
+        has_qr = bool(link and qrcode is not None)
+        qr_panel_w = 300 if has_qr else 0
+        inner_w = (card_x1 - 72 - qr_panel_w) - tx - (48 if qr_panel_w else 0)
+        qr_size = 224
 
+    # Scale typography smoothly when text is concise so cards feel rich and intentional
+    is_compact = len(desc_text) < 120
+    title_font = fonts.get(74 if poster is None else (72 if is_compact else 62), "black")
+    title_lines = wrap_text(measure, title_text, title_font, inner_w, max_lines=2)
+    if len(title_lines) > 2 or (title_lines and title_lines[-1].endswith("…")):
+        title_font = fonts.get(52, "black")
+        title_lines = wrap_text(measure, title_text, title_font, inner_w, max_lines=2)
+    title_line_h = int(getattr(title_font, "size", 60) * 1.14)
+
+    f_sub = fonts.get(34 if is_compact else 30, "bold")
+    sub_lines = wrap_text(measure, subtitle_text, f_sub, inner_w, max_lines=2) if subtitle_text else []
+
+    f_info = fonts.get(30, "bold")
+    f_loc = fonts.get(26, "regular")
+    loc_lines = wrap_text(measure, loc_label, f_loc, inner_w - 44, max_lines=2) if loc_label else []
+
+    f_desc = fonts.get(28 if is_compact else 26, "regular")
+    desc_line_h = 40 if is_compact else 38
+    desc_lines = wrap_text(measure, desc_text, f_desc, inner_w, max_lines=7) if desc_text else []
+
+    # Calculate natural content height for tight, balanced vertical centering
+    content_h = len(title_lines) * title_line_h
+    if sub_lines:
+        content_h += 8 + len(sub_lines) * 40
+    content_h += 48  # divider spacing
+    if dt_label:
+        content_h += 48
+    if loc_lines:
+        content_h += len(loc_lines) * 38 + 8
+    if desc_lines:
+        content_h += 16 + len(desc_lines) * desc_line_h
+    if poster is not None and has_qr:
+        content_h += 32 + (qr_size + 24)
+
+    pad_y = 62
+    min_card_h = 430
+    max_card_h = SLIDE_HEIGHT - 200  # 880
+    card_h = max(min_card_h, min(max_card_h, content_h + pad_y * 2))
+
+    # Clamp description lines if card hit max height
+    if content_h + pad_y * 2 > max_card_h and desc_lines:
+        overflow_lines = (content_h + pad_y * 2 - max_card_h + desc_line_h - 1) // desc_line_h
+        keep = max(1, len(desc_lines) - overflow_lines)
+        desc_lines = wrap_text(measure, desc_text, f_desc, inner_w, max_lines=keep)
+
+    card_y0 = (SLIDE_HEIGHT - card_h) // 2
+    card_y1 = card_y0 + card_h
+    card_box = (card_x0, card_y0, card_x1, card_y1)
+
+    _draw_frosted_card(
+        canvas, bg_img, card_box, radius=32,
+        fill_rgba=theme["card_fill"], border_rgba=theme["card_border"],
+        accent_bar_rgb=None,
+    )
+
+    if poster is not None:
         px = 1104
         py = (SLIDE_HEIGHT - poster.height) // 2
-        # Soft poster shadow
         ps = Image.new("RGBA", (poster.width + 48, poster.height + 48), (0, 0, 0, 0))
         ImageDraw.Draw(ps).rounded_rectangle(
-            (24, 30, 24 + poster.width, 30 + poster.height), radius=28, fill=(0, 0, 0, 96)
+            (24, 30, 24 + poster.width, 30 + poster.height), radius=28, fill=(0, 0, 0, 88)
         )
         ps = ps.filter(ImageFilter.GaussianBlur(18))
         canvas.alpha_composite(ps, (px - 24, py - 24))
         canvas.alpha_composite(poster, (px, py))
 
-        tx = card_box[0] + 58
-        inner_w = card_box[2] - tx - 52
-        qr_size = 128
-        qr_bottom_reserve = 176 if link and qrcode is not None else 0
-    else:
-        # Centered spacious frosted glass card
-        card_box = (margin_x + 48, card_y0 + 18, SLIDE_WIDTH - margin_x - 48, card_y1 - 18)
-        _draw_frosted_card(
-            canvas, bg_img, card_box, radius=32,
-            fill_rgba=theme["card_fill"], border_rgba=theme["card_border"],
-            accent_bar_rgb=accent_rgb,
-        )
-        tx = card_box[0] + 72
-        qr_panel_w = 300 if link and qrcode is not None else 0
-        inner_w = (card_box[2] - 72 - qr_panel_w) - tx - (48 if qr_panel_w else 0)
-        qr_size = 224
-        qr_bottom_reserve = 0
-
     draw = ImageDraw.Draw(canvas, "RGBA")
-    y = card_box[1] + 54
+    y = card_y0 + pad_y
 
-    # Calendar eyebrow label (no pill badge)
-    cal_name = str(event.get("calendar_name") or "").strip()
-    if cal_name:
-        draw.rounded_rectangle((tx, y + 12, tx + 34, y + 17), radius=2, fill=(*accent_rgb, 255))
-        draw.text((tx + 46, y), cal_name.upper(), font=fonts.get(25, "bold"), fill=(*accent_rgb, 255))
-        y += 46
-
-    # Auto-sized title (up to 2 lines)
-    title_font = fonts.get(68, "black") if poster is None else fonts.get(60, "black")
-    title_lines = wrap_text(draw, title_text, title_font, inner_w, max_lines=2)
-    if len(title_lines) > 2 or (title_lines and title_lines[-1].endswith("…")):
-        title_font = fonts.get(50, "black")
-        title_lines = wrap_text(draw, title_text, title_font, inner_w, max_lines=2)
-
-    title_line_h = int(getattr(title_font, "size", 52) * 1.15)
+    # Title
     for line in title_lines:
         draw.text((tx, y), line, font=title_font, fill=theme["text_primary"])
         y += title_line_h
 
-    # Optional subtitle
-    if subtitle_text:
-        f_sub = fonts.get(30, "bold")
+    # Subtitle
+    if sub_lines:
         y += 8
-        for line in wrap_text(draw, subtitle_text, f_sub, inner_w, max_lines=2):
-            draw.text((tx, y), line, font=f_sub, fill=(*accent_rgb, 255))
-            y += 38
+        for line in sub_lines:
+            draw.text((tx, y), line, font=f_sub, fill=theme["text_secondary"])
+            y += 40
 
     y += 22
-    draw.line([(tx, y), (tx + min(inner_w, 560), y)], fill=theme["divider"], width=2)
+    _draw_alpha_line(canvas, [(tx, y), (tx + inner_w, y)], fill=theme["divider"], width=2)
+    draw = ImageDraw.Draw(canvas, "RGBA")
     y += 26
 
     # Date & time row
-    f_info = fonts.get(28, "bold")
     if dt_label:
-        _draw_calendar_icon(draw, tx, y + 7, 26, (*accent_rgb, 255))
+        _draw_calendar_icon(draw, tx, y + 7, 26, (*theme["accent"], 255))
         draw.text((tx + 44, y), dt_label, font=f_info, fill=theme["text_primary"])
         y += 48
 
     # Location row
-    if loc_label:
-        f_loc = fonts.get(26, "regular")
-        loc_lines = wrap_text(draw, loc_label, f_loc, inner_w - 44, max_lines=2)
-        _draw_pin_icon(draw, tx, y + 5, 26, (*accent_rgb, 255))
+    if loc_lines:
+        _draw_pin_icon(draw, tx, y + 5, 26, (*theme["accent"], 255))
         for i, line in enumerate(loc_lines):
             draw.text((tx + 44, y), line, font=f_loc, fill=theme["text_secondary"])
-            y += 36 if i < len(loc_lines) - 1 else 46
+            y += 38 if i < len(loc_lines) - 1 else 46
 
     # Wrapped description
-    if desc_text:
-        y += 10
-        f_desc = fonts.get(26, "regular")
-        max_desc_y = card_box[3] - 48 - qr_bottom_reserve
-        line_h = 38
-        avail_lines = max(0, (max_desc_y - y) // line_h)
-        if avail_lines > 0:
-            for line in wrap_text(draw, desc_text, f_desc, inner_w, max_lines=min(avail_lines, 7)):
-                draw.text((tx, y), line, font=f_desc, fill=theme["text_secondary"])
-                y += line_h
+    if desc_lines:
+        y += 14
+        for line in desc_lines:
+            draw.text((tx, y), line, font=f_desc, fill=theme["text_secondary"])
+            y += desc_line_h
 
     # QR Code block when link is present
-    qr_img = make_qr_image(link, size=qr_size) if link else None
+    qr_img = make_qr_image(link, size=qr_size) if has_qr else None
     if qr_img is not None:
         if poster is not None:
             pad = 12
             qx = tx
-            qy = card_box[3] - 48 - (qr_size + pad * 2)
+            qy = card_y1 - pad_y - (qr_size + pad * 2)
             draw.rounded_rectangle(
                 (qx, qy, qx + qr_size + pad * 2, qy + qr_size + pad * 2),
                 radius=16, fill=(255, 255, 255, 255),
@@ -957,7 +1065,7 @@ def render_detail_slide(
             pad = 16
             panel_w = qr_size + pad * 2
             qx = card_box[2] - 72 - panel_w
-            qy = card_box[1] + (card_box[3] - card_box[1] - (panel_w + 76)) // 2
+            qy = card_y0 + (card_h - (panel_w + 76)) // 2
             draw.rounded_rectangle(
                 (qx, qy, qx + panel_w, qy + panel_w),
                 radius=22, fill=(255, 255, 255, 255),

@@ -134,10 +134,11 @@ class ChurchToolsClient:
         image_url: Optional[str] = None
         image_focus: Tuple[float, float] = (0.5, 0.5)
         if isinstance(image_obj, dict):
+            # ChurchTools imageUrl is a 150px thumbnail; fileUrl/relativeUrl serves the full-res original.
             raw_img_url = (
-                image_obj.get("imageUrl")
-                or image_obj.get("fileUrl")
+                image_obj.get("fileUrl")
                 or image_obj.get("relativeUrl")
+                or image_obj.get("imageUrl")
             )
             image_url = self._join_base_url(raw_img_url)
             focus = (

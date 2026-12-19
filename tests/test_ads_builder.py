@@ -81,6 +81,7 @@ def test_ct_get_appointments_v3_and_flat_with_filters():
                     "city": "Musterstadt",
                 },
                 "image": {
+                    "fileUrl": "https://example.church.tools/?q=public/filedownload&id=10&filename=full",
                     "imageUrl": "https://example.church.tools/images/10/abc",
                     "imageOption": {"focus": {"x": 0.25, "y": 0.75}},
                 },
@@ -136,6 +137,7 @@ def test_ct_get_appointments_v3_and_flat_with_filters():
     assert first["title"] == "Abendgottesdienst"
     assert first["location_name"] == "Gemeindehaus"
     assert first["location_address"] == "Musterstraße 1, 12345 Musterstadt"
+    assert first["image_url"] == "https://example.church.tools/?q=public/filedownload&id=10&filename=full"
     assert first["image_focus"] == (0.25, 0.75)
     assert first["link"] == "https://example.org/event"
 

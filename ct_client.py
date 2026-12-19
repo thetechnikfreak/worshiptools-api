@@ -256,7 +256,8 @@ class ChurchToolsClient:
 
     def get_fact_names(self) -> Dict[int, str]:
         """Fact definitions as {factId: name} (Fakten in ChurchTools)."""
-        defs = self.request("GET", "event/masterdata") or []
+        data = self.request("GET", "event/masterdata") or {}
+        defs = data.get("facts", []) if isinstance(data, dict) else []
         return {int(f["id"]): str(f.get("nameTranslated") or f.get("name") or "") for f in defs if "id" in f}
 
     def get_event_facts(self, event_id: int, fact_names: Dict[int, str]) -> Dict[str, Any]:

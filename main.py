@@ -1238,8 +1238,8 @@ def get_churchtools_services():
             # Check if this service was seen before with an empty or different subtitle
             was_seen_empty = state.is_seen("ct_new_services", f"ct:{ev_id}:") or state.is_seen("ct_new_services", f"ct:{ev_id}::{start_date}")
 
-            facts = ct_client.get_event_facts(ev_id, fact_names) if fact_names else {}
-            livestream_val = str(next((v for k, v in facts.items() if k.lower() == "livestream"), "") or "").lower()
+            facts = ct_client.get_event_facts(ev_id, fact_names)
+            livestream_val = str(next((v for k, v in facts.items() if k.lower() == "livestream" or str(v).lower() in ("live gestreamt", "nicht live")), "") or "").lower()
             item = {
                 "id": ev_id,
                 "appointment_id": app_id,

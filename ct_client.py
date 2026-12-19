@@ -254,6 +254,20 @@ class ChurchToolsClient:
     def get_event(self, event_id: int) -> Dict[str, Any]:
         return self.request("GET", f"events/{event_id}?include=eventServices")
 
+    def get_fact_names(self) -> Dict[int, str]:
+        """Fact definitions as {factId: name} (Fakten in ChurchTools)."""
+        defs = self.request("GET", "event/masterdata") or []
+        return {int(f["id"]): str(f.get("nameTranslated") or f.get("name") or "") for f in defs if "id" in f}
+
+    def get_event_facts(self, event_id: int, fact_names: Dict[int, str]) -> Dict[str, Any]:
+        """Event facts as {name: value}; empty on error so listings never break."""
+        try:
+            rows = self.request("GET", f"events/{event_id}/facts") or []
+        except Exception as e:
+            logger.warning("Could not load facts for event %s: %s", event_id, e)
+            return {}
+        return {fact_names.get(int(r["factId"]), str(r["factId"])): r.get("value") for r in rows if "factId" in r}
+
     def get_appointment(self, calendar_id: int, appointment_id: int) -> Dict[str, Any]:
         res = self.request("GET", f"calendars/{calendar_id}/appointments/{appointment_id}")
         return res.get("appointment") if isinstance(res, dict) and "appointment" in res else res

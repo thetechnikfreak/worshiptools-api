@@ -1192,6 +1192,11 @@ def get_churchtools_services():
         events = ct_client.get_events(from_date=from_date, to_date=to_date)
         result = []
         apt_cache = {}
+        try:
+            fact_names = ct_client.get_fact_names()
+        except Exception as e:
+            logging.warning(f"Could not load ChurchTools fact definitions: {e}")
+            fact_names = {}
 
         for ev in events:
             ev_id = ev.get("id")
@@ -1233,9 +1238,14 @@ def get_churchtools_services():
             # Check if this service was seen before with an empty or different subtitle
             was_seen_empty = state.is_seen("ct_new_services", f"ct:{ev_id}:") or state.is_seen("ct_new_services", f"ct:{ev_id}::{start_date}")
 
+            facts = ct_client.get_event_facts(ev_id, fact_names) if fact_names else {}
+            livestream_val = str(next((v for k, v in facts.items() if k.lower() == "livestream"), "") or "").lower()
             item = {
                 "id": ev_id,
                 "appointment_id": app_id,
+                "facts": facts,
+                # "nicht live" must not count as live
+                "livestream": bool(livestream_val) and not livestream_val.startswith(("nicht", "nein", "no", "false", "0")),
                 "type": event_type,
                 "title": event_type,
                 "subtitle": subtitle,

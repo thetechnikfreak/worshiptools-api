@@ -1,7 +1,10 @@
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+import requests
 
 from ct_client import ChurchToolsClient
 from sync.models import CanonicalService
@@ -21,8 +24,46 @@ class ServicesSyncDomain:
         self.service_types_map = config.get("service_types", {})
         self.default_template = config.get("default_template", "Gottesdienst")
         self.tie_window_seconds = config.get("sync", {}).get("tie_window_seconds", 60)
-        self.delete_mode = config.get("sync", {}).get("delete_mode", "off")
-        self.missing_runs_before_delete = config.get("sync", {}).get("missing_runs_before_delete", 2)
+        env_delete_mode = (os.environ.get("SYNC_DELETE_MODE") or "").strip().lower()
+        self.delete_mode = env_delete_mode or config.get("sync", {}).get("delete_mode", "both")
+        self.max_deletes_per_run = int(config.get("sync", {}).get("max_deletes_per_run", 3))
+        self.missing_runs_before_delete = int(config.get("sync", {}).get("missing_runs_before_delete", 1))
+
+    @staticmethod
+    def _is_not_found(exc: Exception) -> bool:
+        return isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 404
+
+    def _ct_resource_exists(self, cal_id: int, ct_id: str) -> bool:
+        if not str(ct_id).isdigit():
+            return False
+        ct_id_int = int(ct_id)
+        try:
+            self.ct.get_event(ct_id_int)
+            return True
+        except Exception as e:
+            if not self._is_not_found(e):
+                logger.warning("CT event existence check failed for %s: %s", ct_id, e)
+                return True
+        try:
+            self.ct.get_appointment(cal_id, ct_id_int)
+            return True
+        except Exception as e:
+            if not self._is_not_found(e):
+                logger.warning("CT appointment existence check failed for %s: %s", ct_id, e)
+                return True
+            return False
+
+    def _wt_cuelist_exists(self, wt_id: str) -> bool:
+        if not wt_id:
+            return False
+        try:
+            self.wt.get_firestore_document(f"cuelists/{wt_id}")
+            return True
+        except Exception as e:
+            if not self._is_not_found(e):
+                logger.warning("WT cuelist existence check failed for %s: %s", wt_id, e)
+                return True
+            return False
 
     def _to_local_time(self, iso_utc_str: str) -> str:
         dt = datetime.fromisoformat(iso_utc_str.replace("Z", "+00:00"))
@@ -138,6 +179,7 @@ class ServicesSyncDomain:
         linked_wt_ids = set()
 
         wt_type_map = {v.lower(): k for k, v in self.load_wt_service_type_names().items()}
+        deletes_this_run = 0
 
         # 1. Process existing links
         for link in links:
@@ -151,8 +193,15 @@ class ServicesSyncDomain:
 
             # Check for deletions
             if not ct_item and wt_item:
+                if self._ct_resource_exists(cal_id, ct_id):
+                    continue
                 count = self.state.mark_missing("service", ct_id, wt_id)
-                if count >= self.missing_runs_before_delete and self.delete_mode in ("both", "wt_only"):
+                if (
+                    count >= self.missing_runs_before_delete
+                    and self.delete_mode in ("both", "wt_only")
+                    and deletes_this_run < self.max_deletes_per_run
+                ):
+                    deletes_this_run += 1
                     result["deleted_in_wt"].append({"wt_id": wt_id, "name": wt_item.name})
                     if not dry_run:
                         self.wt.delete_service(wt_id)
@@ -160,15 +209,24 @@ class ServicesSyncDomain:
                 continue
 
             if not wt_item and ct_item:
+                if self._wt_cuelist_exists(wt_id):
+                    continue
                 count = self.state.mark_missing("service", ct_id, wt_id)
-                if count >= self.missing_runs_before_delete and self.delete_mode in ("both", "ct_only"):
+                if (
+                    count >= self.missing_runs_before_delete
+                    and self.delete_mode in ("both", "ct_only")
+                    and deletes_this_run < self.max_deletes_per_run
+                ):
+                    deletes_this_run += 1
                     result["deleted_in_ct"].append({"ct_id": ct_id, "name": ct_item.name})
                     if not dry_run:
-                        self.ct.delete_event(int(ct_id))
+                        self.ct.delete_event_and_appointment(cal_id, int(ct_id))
                         self.state.mark_deleted("service", ct_id, wt_id)
                 continue
 
             if not ct_item and not wt_item:
+                if not dry_run and not self._ct_resource_exists(cal_id, ct_id) and not self._wt_cuelist_exists(wt_id):
+                    self.state.mark_deleted("service", ct_id, wt_id)
                 continue
 
             # Both items exist: Compare hashes
@@ -268,7 +326,17 @@ class ServicesSyncDomain:
                     if not dry_run:
                         created = self.wt.create_service(service_type_id=type_uuid, times=[ct_item.start_time], name=ct_item.name)
                         new_wt_id = created["id"]
-                        self.state.upsert_link("service", ct_item.id, new_wt_id, ct_item.compute_hash(), "", ct_item.mod_timestamp, "")
+                        created_wt_mod = created.get("mod", "")
+                        created_wt_hash = CanonicalService(
+                            id=new_wt_id,
+                            type_name=ct_item.type_name,
+                            name=ct_item.name,
+                            start_time=ct_item.start_time,
+                            notes="",
+                            mod_timestamp=created_wt_mod,
+                            is_canceled=False,
+                        ).compute_hash()
+                        self.state.upsert_link("service", ct_item.id, new_wt_id, ct_item.compute_hash(), created_wt_hash, ct_item.mod_timestamp, created_wt_mod)
 
         # Remaining unlinked WT services -> Create in CT
         for wt_item in unlinked_wt:
@@ -285,14 +353,21 @@ class ServicesSyncDomain:
                     start_iso=start_utc,
                     end_iso=end_utc,
                     title=wt_item.type_name,
-                    subtitle=wt_item.name
+                    subtitle=wt_item.name,
+                    template_name=self.default_template,
                 )
-                new_ct_event_id = str(appt_res.get("appointment", {}).get("calculatedDates", {})
-                                     .get(list(appt_res.get("appointment", {}).get("calculatedDates", {}).keys())[0], {})
-                                     .get("event", {}).get("domainIdentifier", "")) if "appointment" in appt_res else ""
-                if not new_ct_event_id and "id" in appt_res:
-                    new_ct_event_id = str(appt_res["id"])
-
-                self.state.upsert_link("service", new_ct_event_id or "pending", wt_item.id, "", wt_item.compute_hash(), "", wt_item.mod_timestamp)
+                new_ct_event_id = str(
+                    appt_res.get("event_id")
+                    or self.ct._extract_event_id_from_appointment_payload(appt_res)
+                    or ""
+                )
+                if new_ct_event_id:
+                    wt_hash = wt_item.compute_hash()
+                    self.state.upsert_link("service", new_ct_event_id, wt_item.id, wt_hash, wt_hash, "", wt_item.mod_timestamp)
+                else:
+                    logger.warning(
+                        "Created CT appointment for WT service %s without resolving a CT event ID; skipping link creation.",
+                        wt_item.id,
+                    )
 
         return result

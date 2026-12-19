@@ -18,9 +18,9 @@ sync:
   # Dieses Intervall dient als Fallback für ChurchTools -> WorshipTools sowie Team-Zuweisungen (z. B. 600-900 s).
   interval_seconds: 120        # Hintergrund-Sync alle 2 Minuten
   tie_window_seconds: 60       # Zeitfenster bei gleichzeitigen Änderungen (CT hat Vorrang)
-  delete_mode: "off"           # Optionen: "off" (sicher), "ct_only", "both"
+  delete_mode: "both"          # Optionen: "off", "ct_only", "wt_only", "both"
   max_deletes_per_run: 3
-  missing_runs_before_delete: 2
+  missing_runs_before_delete: 1
 
 # Zuordnung von Diensten aus ChurchTools zu Rollen in WorshipTools
 # Format: "ChurchTools Dienstname": "WorshipTools Rollenname"

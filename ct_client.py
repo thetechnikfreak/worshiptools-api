@@ -1,3 +1,4 @@
+from datetime import date, datetime, timedelta, timezone
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
@@ -260,11 +261,98 @@ class ChurchToolsClient:
     def get_event_templates(self) -> List[Dict[str, Any]]:
         return self.request("GET", "eventtemplates") or []
 
+    @staticmethod
+    def _clean_appointment_address(addr: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(addr, dict):
+            return None
+
+        def _to_float(val: Any) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+
+        name = addr.get("name") or addr.get("meetingAt") or None
+        street = addr.get("street") or None
+        zip_code = addr.get("zip") or addr.get("postalcode") or None
+        city = addr.get("city") or None
+        if not any((name, street, zip_code, city)):
+            return None
+
+        raw_lat = addr.get("latitude") if addr.get("latitude") is not None else addr.get("geoLat")
+        raw_lng = addr.get("longitude") if addr.get("longitude") is not None else addr.get("geoLng")
+        return {
+            "name": name,
+            "street": street,
+            "addition": addr.get("addition") or None,
+            "district": addr.get("district") or None,
+            "zip": zip_code,
+            "city": city,
+            "country": addr.get("country") or None,
+            "latitude": _to_float(raw_lat),
+            "longitude": _to_float(raw_lng),
+        }
+
+    @staticmethod
+    def _extract_event_id_from_appointment_payload(payload: Any) -> Optional[str]:
+        if not isinstance(payload, dict):
+            return None
+        candidates = [payload.get("calculatedDates")]
+        nested = payload.get("appointment")
+        if isinstance(nested, dict):
+            candidates.append(nested.get("calculatedDates"))
+        for calc_dates in candidates:
+            if not isinstance(calc_dates, dict):
+                continue
+            for val in calc_dates.values():
+                if not isinstance(val, dict):
+                    continue
+                ev = val.get("event")
+                if isinstance(ev, dict):
+                    eid = ev.get("domainIdentifier") or ev.get("id")
+                    if eid is not None and str(eid).strip():
+                        return str(eid).strip()
+        return None
+
+    def _select_event_template(self, calendar_id: int, title: str, template_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        try:
+            templates = self.get_event_templates() or []
+        except Exception as e:
+            logger.warning("Could not fetch ChurchTools event templates: %s", e)
+            return None
+        if not templates:
+            return None
+
+        cal_templates = [t for t in templates if isinstance(t, dict) and t.get("calendarId") in (None, calendar_id)]
+        pool = cal_templates or [t for t in templates if isinstance(t, dict)]
+        if not pool:
+            return None
+
+        def _matches_name(tpl: Dict[str, Any], target: str) -> bool:
+            target_low = target.strip().lower()
+            if not target_low:
+                return False
+            return any(str(tpl.get(k) or "").strip().lower() == target_low for k in ("templateName", "eventName"))
+
+        for candidate_name in (title, template_name or ""):
+            if candidate_name:
+                for tpl in pool:
+                    if _matches_name(tpl, candidate_name):
+                        return tpl
+
+        for tpl in pool:
+            if tpl.get("id") == 0:
+                return tpl
+        return pool[0]
+
     def create_appointment_and_event(self, calendar_id: int, start_iso: str, end_iso: str,
                                     title: str, subtitle: Optional[str] = None,
-                                    description: Optional[str] = None) -> Dict[str, Any]:
-        """Creates an appointment (which in turn creates the linked CT event)."""
-        payload = {
+                                    description: Optional[str] = None,
+                                    template_name: Optional[str] = None) -> Dict[str, Any]:
+        """Creates an appointment with a linked CT service-planning event when a template is available."""
+        payload: Dict[str, Any] = {
             "title": title,
             "subtitle": subtitle or "",
             "description": description or "",
@@ -273,24 +361,84 @@ class ChurchToolsClient:
             "allDay": False,
             "isInternal": False
         }
+        tpl = self._select_event_template(calendar_id, title, template_name=template_name)
+        if tpl and tpl.get("id") is not None:
+            tpl_services = [
+                {"serviceId": int(s["serviceId"]), "count": int(s["count"])}
+                for s in (tpl.get("services") or [])
+                if isinstance(s, dict) and s.get("serviceId") is not None and s.get("count") is not None
+            ]
+            payload["events"] = [{
+                "startDate": start_iso,
+                "eventTemplateId": int(tpl["id"]),
+                "services": tpl_services,
+            }]
+
         res = self.request("POST", f"calendars/{calendar_id}/appointments", json=payload)
+        event_id = self._extract_event_id_from_appointment_payload(res)
+        if not event_id and isinstance(res, dict):
+            appt_id = (
+                (res.get("appointment") or {}).get("id")
+                or (res.get("base") or {}).get("id")
+                or res.get("id")
+            )
+            if appt_id:
+                try:
+                    full_appt = self.request("GET", f"calendars/{calendar_id}/appointments/{appt_id}")
+                    event_id = self._extract_event_id_from_appointment_payload(full_appt)
+                except Exception as e:
+                    logger.warning("Could not reload appointment %s to resolve event id: %s", appt_id, e)
+                if not event_id and start_iso and len(start_iso) >= 10:
+                    try:
+                        d_from = date.fromisoformat(start_iso[:10])
+                        d_to = (d_from + timedelta(days=2)).isoformat()
+                        for ev in self.get_events(d_from.isoformat(), d_to, include_services=False) or []:
+                            if str(ev.get("appointmentId")) == str(appt_id) and ev.get("id") is not None:
+                                event_id = str(ev["id"])
+                                break
+                    except Exception as e:
+                        logger.warning("Could not query events for appointment %s: %s", appt_id, e)
+
+        if isinstance(res, dict) and event_id:
+            res["event_id"] = str(event_id)
         return res
 
     def update_appointment(self, calendar_id: int, appointment_id: int,
                            title: Optional[str] = None, subtitle: Optional[str] = None,
                            start_iso: Optional[str] = None, end_iso: Optional[str] = None,
-                           description: Optional[str] = None) -> Dict[str, Any]:
+                           description: Optional[str] = None, link: Optional[str] = None,
+                           address: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         appt = self.get_appointment(calendar_id, appointment_id)
-        payload = {
+        resolved_start = start_iso if start_iso is not None else appt.get("startDate")
+        if end_iso is not None:
+            resolved_end = end_iso
+        elif start_iso is not None and appt.get("startDate") and appt.get("endDate") and "T" in str(start_iso):
+            orig_start = datetime.fromisoformat(str(appt["startDate"]).replace("Z", "+00:00"))
+            orig_end = datetime.fromisoformat(str(appt["endDate"]).replace("Z", "+00:00"))
+            new_start = datetime.fromisoformat(str(start_iso).replace("Z", "+00:00"))
+            duration = orig_end - orig_start
+            if duration.total_seconds() <= 0:
+                duration = timedelta(hours=1)
+            resolved_end = (new_start + duration).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            resolved_end = appt.get("endDate")
+
+        payload: Dict[str, Any] = {
             "title": title if title is not None else appt.get("title", ""),
             "subtitle": subtitle if subtitle is not None else (appt.get("subtitle") or ""),
             "description": description if description is not None else (appt.get("description") or ""),
-            "startDate": start_iso if start_iso is not None else appt.get("startDate"),
-            "endDate": end_iso if end_iso is not None else appt.get("endDate"),
+            "startDate": resolved_start,
+            "endDate": resolved_end,
             "allDay": appt.get("allDay", False),
             "isInternal": appt.get("isInternal", False),
             "version": appt.get("version", 1)
         }
+        resolved_link = link if link is not None else appt.get("link")
+        if resolved_link is not None:
+            payload["link"] = resolved_link
+        resolved_addr = self._clean_appointment_address(address if address is not None else appt.get("address"))
+        if resolved_addr is not None:
+            payload["address"] = resolved_addr
         return self.request("PUT", f"calendars/{calendar_id}/appointments/{appointment_id}", json=payload)
 
     def delete_appointment(self, calendar_id: int, appointment_id: int):
@@ -298,6 +446,52 @@ class ChurchToolsClient:
 
     def delete_event(self, event_id: int):
         return self.request("DELETE", f"events/{event_id}")
+
+    def delete_event_and_appointment(self, calendar_id: int, ct_id: int) -> None:
+        """Delete a CT event and its non-recurring appointment (or bare appointment if no event exists)."""
+        def _is_404(exc: requests.HTTPError) -> bool:
+            return exc.response is not None and exc.response.status_code == 404
+
+        ev = None
+        try:
+            ev = self.get_event(ct_id)
+        except requests.HTTPError as e:
+            if not _is_404(e):
+                raise
+
+        if ev:
+            appt_id = ev.get("appointmentId")
+            appt = None
+            if appt_id:
+                try:
+                    appt = self.get_appointment(calendar_id, int(appt_id))
+                except requests.HTTPError as e:
+                    if not _is_404(e):
+                        raise
+            try:
+                self.delete_event(ct_id)
+            except requests.HTTPError as e:
+                if not _is_404(e):
+                    raise
+            if appt and not appt.get("repeatId"):
+                try:
+                    self.delete_appointment(calendar_id, int(appt_id))
+                except requests.HTTPError as e:
+                    if not _is_404(e):
+                        raise
+        else:
+            appt = None
+            try:
+                appt = self.get_appointment(calendar_id, ct_id)
+            except requests.HTTPError as e:
+                if not _is_404(e):
+                    raise
+            if appt and not appt.get("repeatId"):
+                try:
+                    self.delete_appointment(calendar_id, ct_id)
+                except requests.HTTPError as e:
+                    if not _is_404(e):
+                        raise
 
     # Agenda endpoints
     def get_agenda(self, event_id: int) -> Optional[Dict[str, Any]]:
